@@ -7,7 +7,7 @@ upper_ascii() {
 
 NATIVE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$NATIVE_DIR/../../.." && pwd)"
-VERSION="${WASMTIME_VERSION:-50.0.1}"
+VERSION="${WASMTIME_VERSION:-51.0.0}"
 DEPS="$NATIVE_DIR/.deps"
 
 download_wasmtime() (

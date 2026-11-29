@@ -54,7 +54,7 @@ permissions:
   contents: read
 
 env:
-  WASMTIME_VERSION: "50.0.1"
+  WASMTIME_VERSION: "51.0.0"
   WASMTIME_RUST_VERSION: "1.97.0"
 
 jobs:
