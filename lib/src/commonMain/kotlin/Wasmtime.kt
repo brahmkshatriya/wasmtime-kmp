@@ -75,7 +75,24 @@ public data class WasmtimeHttpRequest(
     public val url: String,
     public val headers: List<WasmtimeHttpHeader> = emptyList(),
     public val body: ByteArray = ByteArray(0),
-)
+) {
+    override fun equals(other: Any?): Boolean =
+        this === other || (
+            other is WasmtimeHttpRequest &&
+                method == other.method &&
+                url == other.url &&
+                headers == other.headers &&
+                body.contentEquals(other.body)
+            )
+
+    override fun hashCode(): Int {
+        var result = method.hashCode()
+        result = 31 * result + url.hashCode()
+        result = 31 * result + headers.hashCode()
+        result = 31 * result + body.contentHashCode()
+        return result
+    }
+}
 
 /**
  * HTTP response returned by [WasmtimeHttpHandler] to the guest.
@@ -91,6 +108,21 @@ public data class WasmtimeHttpResponse(
 ) {
     init {
         require(statusCode in 100..599) { "statusCode must be between 100 and 599" }
+    }
+
+    override fun equals(other: Any?): Boolean =
+        this === other || (
+            other is WasmtimeHttpResponse &&
+                statusCode == other.statusCode &&
+                headers == other.headers &&
+                body.contentEquals(other.body)
+            )
+
+    override fun hashCode(): Int {
+        var result = statusCode
+        result = 31 * result + headers.hashCode()
+        result = 31 * result + body.contentHashCode()
+        return result
     }
 }
 
@@ -150,6 +182,11 @@ public data class WasmtimeRuntimeModule(
         require('\u0000' !in name) { "runtime module name must not contain NUL" }
         require(wasm.isNotEmpty()) { "runtime module wasm must not be empty" }
     }
+
+    override fun equals(other: Any?): Boolean =
+        this === other || (other is WasmtimeRuntimeModule && name == other.name && wasm.contentEquals(other.wasm))
+
+    override fun hashCode(): Int = 31 * name.hashCode() + wasm.contentHashCode()
 }
 
 /**
@@ -367,7 +404,7 @@ public class WasmtimeModule internal constructor(
 
     private fun beginUse() {
         check(closing.load() == 0) { "Wasmtime module is closed" }
-        activeUses.addAndFetch(1)
+        check(activeUses.addAndFetch(1) > 0) { "Wasmtime module lifecycle overflow" }
         if (closing.load() != 0) {
             finishUse()
             error("Wasmtime module is closed")
@@ -504,7 +541,7 @@ public class WasmtimeInstance internal constructor(
 
     private fun beginUse() {
         check(closing.load() == 0) { "Wasmtime instance is closed" }
-        activeUses.addAndFetch(1)
+        check(activeUses.addAndFetch(1) > 0) { "Wasmtime instance lifecycle overflow" }
         if (closing.load() != 0) {
             finishUse()
             error("Wasmtime instance is closed")
@@ -579,7 +616,7 @@ public class WasmtimeI32Function internal constructor(
 
     private fun beginUse() {
         check(closing.load() == 0) { "Wasmtime function is closed" }
-        activeUses.addAndFetch(1)
+        check(activeUses.addAndFetch(1) > 0) { "Wasmtime function lifecycle overflow" }
         if (closing.load() != 0) {
             finishFunctionUse()
             error("Wasmtime function is closed")

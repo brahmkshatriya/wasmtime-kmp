@@ -2,12 +2,14 @@ package dev.brahmkshatriya.wasmtime
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.yield
-import kotlin.concurrent.atomics.AtomicInt
-import kotlin.concurrent.atomics.ExperimentalAtomicApi
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.TimeSource
 
 /**
@@ -46,6 +48,10 @@ public class WasmtimeExtensionException(
     public val guestStackTrace: String? = null,
 ) : RuntimeException(message)
 
+internal interface WasmtimeServiceAwareTransport : WasmtimeExtensionTransport {
+    suspend fun closeHostServices()
+}
+
 /**
  * Creates a transport for a generated Wasmtime contract proxy.
  *
@@ -57,8 +63,10 @@ public class WasmtimeExtensionException(
  * val transport = createWasmtimeExtensionTransport(
  *     wasm = extensionBytes,
  *     runtime = runtime,
- *     httpHandler = httpCapability,
- *     storage = WasmtimeStorage(pluginDataDir),
+ *     services = WasmtimeHostServices(
+ *         http = httpCapability,
+ *         storage = WasmtimeStorage(pluginDataDir),
+ *     ),
  * )
  * val plugin = PluginWasmtimeProxy(transport)
  * val value = plugin.load()
@@ -70,7 +78,6 @@ public class WasmtimeExtensionException(
  * @param maxResultBytes maximum serialized contract result/error size, or `0` to accept only empty results.
  * @throws IllegalArgumentException when input modules or [maxResultBytes] violate the configured limits.
  */
-@OptIn(ExperimentalAtomicApi::class)
 public fun createWasmtimeExtensionTransport(
     wasm: ByteArray,
     limits: WasmtimeLimits = WasmtimeLimits(),
@@ -87,47 +94,60 @@ public fun createWasmtimeExtensionTransport(
     validateRuntimeModuleSizes(limits, runtime)
     require(maxArgumentBytes >= 0) { "maxArgumentBytes must be >= 0" }
     require(maxResultBytes >= 0) { "maxResultBytes must be >= 0" }
+    val router = services.createServiceRouter(manifest?.id)
     createPlatformWasmtimeExtensionTransport(
         wasm = wasm,
         limits = limits,
-        httpHandler = services.effectiveHttp(manifest?.id),
+        httpHandler = router,
         storage = services.effectiveStorage(),
         runtime = runtime,
         maxArgumentBytes = maxArgumentBytes,
         maxResultBytes = maxResultBytes,
-    )?.let { return it }
+    )?.let { platformTransport ->
+        return object : WasmtimeServiceAwareTransport, WasmtimeExtensionTransport by platformTransport {
+            override suspend fun closeHostServices() {
+                router?.closeAll()
+            }
+
+            override fun close() {
+                try {
+                    router?.closeSync()
+                } finally {
+                    platformTransport.close()
+                }
+            }
+        }
+    }
 
     val instance = Wasmtime.load(
         wasm = wasm,
         limits = limits,
-        httpHandler = services.effectiveHttp(manifest?.id),
+        httpHandler = router,
         storage = services.effectiveStorage(),
         runtime = runtime,
     )
-    val callGate = AtomicInt(0)
-    return object : WasmtimeExtensionTransport {
+    val callGate = Mutex()
+    return object : WasmtimeServiceAwareTransport {
         override val supportsPersistentResources: Boolean = true
 
-        override suspend fun invoke(methodId: Int, arguments: ByteArray): ByteArray {
-            while (!callGate.compareAndSet(0, 1)) yield()
-            try {
-                services.logger?.log(
-                    WasmtimeExtensionLogEvent(
-                        manifest?.id,
-                        WasmtimeExtensionLogEvent.Level.Debug,
-                        "Calling extension method $methodId (${arguments.size} argument bytes)",
+        override suspend fun invoke(methodId: Int, arguments: ByteArray): ByteArray =
+            withContext(Dispatchers.Default) {
+                callGate.withLock {
+                    services.logger?.log(
+                        WasmtimeExtensionLogEvent(
+                            manifest?.id,
+                            WasmtimeExtensionLogEvent.Level.Debug,
+                            "Calling extension method $methodId (${arguments.size} argument bytes)",
+                        )
                     )
-                )
-                return try {
-                    withContext(Dispatchers.Default) {
-                        if (limits.maxExecutionMillis > 0) {
-                            withTimeout(limits.maxExecutionMillis) {
+                    try {
+                        val result = if (limits.maxExecutionMillis > 0) {
+                            withTimeout(limits.maxExecutionMillis.milliseconds) {
                                 instance.callExtension(methodId, arguments, maxArgumentBytes, maxResultBytes)
                             }
                         } else {
                             instance.callExtension(methodId, arguments, maxArgumentBytes, maxResultBytes)
                         }
-                    }.also { result ->
                         services.logger?.log(
                             WasmtimeExtensionLogEvent(
                                 manifest?.id,
@@ -135,25 +155,23 @@ public fun createWasmtimeExtensionTransport(
                                 "Extension method $methodId completed (${result.size} result bytes)",
                             )
                         )
-                    }
-                } catch (failure: Throwable) {
-                    services.logger?.log(
-                        WasmtimeExtensionLogEvent(
-                            manifest?.id,
-                            WasmtimeExtensionLogEvent.Level.Error,
-                            "Extension method $methodId failed",
-                            failure,
+                        result
+                    } catch (failure: Throwable) {
+                        services.logger?.log(
+                            WasmtimeExtensionLogEvent(
+                                manifest?.id,
+                                WasmtimeExtensionLogEvent.Level.Error,
+                                "Extension method $methodId failed",
+                                failure,
+                            )
                         )
-                    )
-                    throw failure
+                        throw failure
+                    }
                 }
-            } finally {
-                callGate.store(0)
             }
-        }
 
         override fun invokeSync(methodId: Int, arguments: ByteArray): ByteArray {
-            check(callGate.compareAndSet(0, 1)) {
+            check(callGate.tryLock()) {
                 "extension transport is busy; a synchronous call cannot wait for another invocation"
             }
             try {
@@ -166,12 +184,20 @@ public fun createWasmtimeExtensionTransport(
                 )
                 return instance.callExtensionSync(methodId, arguments, maxArgumentBytes, maxResultBytes)
             } finally {
-                callGate.store(0)
+                callGate.unlock()
             }
         }
 
+        override suspend fun closeHostServices() {
+            router?.closeAll()
+        }
+
         override fun close() {
-            instance.close()
+            try {
+                router?.closeSync()
+            } finally {
+                instance.close()
+            }
         }
     }
 }
@@ -227,15 +253,16 @@ public suspend fun WasmtimeInstance.callExtension(
         }
     }
 
-    var state = start.invokeAsync(methodId, 0)
-    var elapsedFromLastPoll = TimeSource.Monotonic.markNow()
-
+    var state = ExtensionProtocol.PENDING
     try {
+        state = start.invokeAsync(methodId, 0)
+        var elapsedFromLastPoll = TimeSource.Monotonic.markNow()
+
         while (state == ExtensionProtocol.PENDING) {
             when (val wakeMillis = nextWakeMillis(0, 0)) {
                 0 -> yield()
-                in 1..Int.MAX_VALUE -> delay(wakeMillis.toLong())
-                else -> delay(1L)
+                in 1..Int.MAX_VALUE -> delay(wakeMillis.milliseconds)
+                else -> delay(1.milliseconds)
             }
 
             val elapsedMillis = elapsedFromLastPoll.elapsedNow().inWholeMilliseconds
@@ -268,7 +295,14 @@ public suspend fun WasmtimeInstance.callExtension(
             else -> error("invalid extension call state: $state")
         }
     } finally {
-        if (state == ExtensionProtocol.PENDING) cancel(0, 0)
+        if (state == ExtensionProtocol.PENDING) {
+            try {
+                withContext(NonCancellable) {
+                    cancel.invokeAsync(0, 0)
+                }
+            } catch (_: Throwable) {
+            }
+        }
     }
 }
 

@@ -2202,10 +2202,12 @@ static int wasmtime_kmp_func_i32_2_call_locked(
         &trap
     );
     if (error != NULL) {
+        http_request_reset(function->instance);
         set_error(error_out, error_message(error));
         return 0;
     }
     if (trap != NULL) {
+        http_request_reset(function->instance);
         set_error(error_out, trap_message(trap));
         return 0;
     }
@@ -2296,6 +2298,7 @@ int wasmtime_kmp_func_i32_2_call_async_poll(
             if (future->future != NULL) {
                 wasmtime_call_future_delete(future->future);
                 future->future = NULL;
+                if (future->instance != NULL) http_request_reset(future->instance);
             }
             future->completed = 1;
             set_error(error_out, copy_cstr("Wasmtime execution deadline exceeded"));
@@ -2310,11 +2313,13 @@ int wasmtime_kmp_func_i32_2_call_async_poll(
     }
 
     if (future->error != NULL) {
+        if (future->instance != NULL) http_request_reset(future->instance);
         set_error(error_out, error_message(future->error));
         future->error = NULL;
         return -1;
     }
     if (future->trap != NULL) {
+        if (future->instance != NULL) http_request_reset(future->instance);
         set_error(error_out, trap_message(future->trap));
         future->trap = NULL;
         return -1;
@@ -2335,6 +2340,7 @@ void wasmtime_kmp_func_i32_2_call_async_close(
     if (future->future != NULL) {
         wasmtime_call_future_delete(future->future);
         future->future = NULL;
+        if (future->instance != NULL) http_request_reset(future->instance);
     }
     if (future->error != NULL) wasmtime_error_delete(future->error);
     if (future->trap != NULL) wasm_trap_delete(future->trap);
@@ -3066,6 +3072,7 @@ static void *jni_http_worker(void *data) {
     jbyteArray body_array = NULL;
     int status = -1;
 
+    if (atomic_load_explicit(&operation->cancelled, memory_order_acquire)) goto done;
     if (!jni_get_env(state->vm, &env, &attached)) goto done;
     bridge_class = (*env)->GetObjectClass(env, state->bridge);
     if (bridge_class == NULL) goto done;
@@ -3097,6 +3104,7 @@ static void *jni_http_worker(void *data) {
         goto done;
     }
 
+    if (atomic_load_explicit(&operation->cancelled, memory_order_acquire)) goto done;
     java_operation = (*env)->CallObjectMethod(env, state->bridge, start, metadata_array, body_array);
     if ((*env)->ExceptionCheck(env)) {
         (*env)->ExceptionClear(env);

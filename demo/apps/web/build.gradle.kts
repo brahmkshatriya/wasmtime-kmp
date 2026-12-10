@@ -26,7 +26,7 @@ kotlin {
     }
     sourceSets.wasmJsTest.dependencies {
         implementation(kotlin("test"))
-        implementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.9.0")
+        implementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.11.0")
         implementation(projects.lib)
         implementation(projects.demo.shared)
     }

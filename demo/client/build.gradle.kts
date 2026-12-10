@@ -44,6 +44,7 @@ kotlin {
 
     sourceSets {
         val commonMain = getByName("commonMain")
+        val desktopNativeMain = getByName("desktopNativeMain")
         val linuxMain = maybeCreate("linuxMain").apply { dependsOn(commonMain) }
         getByName("linuxX64Main").dependsOn(linuxMain)
         getByName("linuxArm64Main").dependsOn(linuxMain)
@@ -53,24 +54,26 @@ kotlin {
             implementation(projects.demo.shared)
             implementation(libs.kotlin.coroutines.core)
             implementation(libs.kotlin.serialization.json)
-            implementation("io.ktor:ktor-client-core:3.6.0")
+            implementation("io.ktor:ktor-client-core:3.6.2")
         }
         androidMain.dependencies {
             implementation(libs.bundles.compose.android)
-            implementation("io.ktor:ktor-client-okhttp:3.6.0")
+            implementation("io.ktor:ktor-client-okhttp:3.6.2")
         }
-        linuxMain.dependencies {
+        desktopNativeMain.dependencies {
             implementation(libs.bundles.compose.native)
             implementation(libs.compose.native.desktop)
-            implementation("io.ktor:ktor-client-curl:3.6.0")
+        }
+        linuxMain.dependencies {
+            implementation("io.ktor:ktor-client-curl:3.6.2")
         }
         jvmMain.dependencies {
             implementation(libs.bundles.compose.android)
-            implementation("io.ktor:ktor-client-okhttp:3.6.0")
+            implementation("io.ktor:ktor-client-okhttp:3.6.2")
         }
         wasmJsMain.dependencies {
             implementation(libs.bundles.compose.android)
-            implementation("io.ktor:ktor-client-js:3.6.0")
+            implementation("io.ktor:ktor-client-js:3.6.2")
         }
     }
 }

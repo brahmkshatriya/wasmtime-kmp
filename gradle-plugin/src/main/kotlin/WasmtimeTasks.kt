@@ -17,11 +17,14 @@ import org.gradle.api.tasks.Input
 import org.gradle.api.tasks.InputDirectory
 import org.gradle.api.tasks.InputFile
 import org.gradle.api.tasks.InputFiles
+import org.gradle.api.tasks.Internal
+import org.gradle.api.tasks.Optional
 import org.gradle.api.tasks.OutputDirectory
 import org.gradle.api.tasks.OutputFile
 import org.gradle.api.tasks.PathSensitive
 import org.gradle.api.tasks.PathSensitivity
 import org.gradle.api.tasks.TaskAction
+import org.gradle.work.DisableCachingByDefault
 import org.gradle.process.ExecOperations
 
 private val WASM_HEADER = byteArrayOf(0, 97, 115, 109, 1, 0, 0, 0)
@@ -69,9 +72,14 @@ internal fun stripWasmMetadata(source: File, target: File) {
     target.writeBytes(output.toByteArray())
 }
 
-internal fun runTypePruner(pruner: File, source: File, target: File) {
+internal fun runTypePruner(
+    pruner: File,
+    source: File,
+    target: File,
+    extraArgs: List<String> = emptyList(),
+) {
     target.parentFile.mkdirs()
-    val process = ProcessBuilder(pruner.absolutePath, source.absolutePath, target.absolutePath)
+    val process = ProcessBuilder(listOf(pruner.absolutePath, source.absolutePath, target.absolutePath) + extraArgs)
         .inheritIO()
         .start()
     if (process.waitFor() != 0) {
@@ -85,15 +93,57 @@ internal fun runTypePruner(pruner: File, source: File, target: File) {
  * This task is registered automatically by the Wasmtime Gradle plugins; consumers normally invoke
  * `exportWasmtimeExtension` or `buildWasmtimeRuntime` instead of configuring it directly.
  */
+@DisableCachingByDefault(because = "Extracts or compiles a host-specific wasm-type-pruner executable")
 abstract class BuildWasmTypePrunerTask : DefaultTask() {
     @get:Input
     abstract val rustVersion: Property<String>
+
+    @get:Input
+    @get:Optional
+    abstract val prebuiltExecutable: Property<String>
+
+    @get:Internal
+    abstract val rootProjectDirectory: DirectoryProperty
 
     @get:OutputFile
     abstract val outputExecutable: RegularFileProperty
 
     @TaskAction
     fun build() {
+        val output = outputExecutable.get().asFile
+        val osNameLower = System.getProperty("os.name").lowercase()
+        val osArchLower = System.getProperty("os.arch").lowercase()
+        val hostOsTag = when {
+            "win" in osNameLower -> "windows"
+            "mac" in osNameLower || "darwin" in osNameLower -> "macos"
+            else -> "linux"
+        }
+        val hostArchTag = when (osArchLower) {
+            "aarch64", "arm64" -> "aarch64"
+            "x86_64", "amd64" -> "x86_64"
+            else -> osArchLower
+        }
+        val suffix = if (hostOsTag == "windows") ".exe" else ""
+
+        val prebuilt = prebuiltExecutable.orNull?.takeIf(String::isNotBlank)?.let(::File)
+        if (prebuilt != null && prebuilt.isFile) {
+            output.parentFile.mkdirs()
+            prebuilt.copyTo(output, overwrite = true)
+            output.setExecutable(true)
+            return
+        }
+
+        val bundledResource = "/wasm-type-pruner/bin/$hostOsTag-$hostArchTag/wasm-type-pruner$suffix"
+        val bundledStream = javaClass.getResourceAsStream(bundledResource)
+        if (bundledStream != null) {
+            output.parentFile.mkdirs()
+            bundledStream.use { input ->
+                output.outputStream().use(input::copyTo)
+            }
+            output.setExecutable(true)
+            return
+        }
+
         val source = File(temporaryDir, "source").apply {
             deleteRecursively()
             mkdirs()
@@ -108,7 +158,8 @@ abstract class BuildWasmTypePrunerTask : DefaultTask() {
         extract("/wasm-type-pruner/Cargo.lock", File(source, "Cargo.lock"))
         extract("/wasm-type-pruner/main.rs", File(source, "src/main.rs"))
 
-        val privateDeps = File(project.rootDir, "lib/src/native/.deps")
+        val rootDir = rootProjectDirectory.get().asFile
+        val privateDeps = File(rootDir, "lib/src/native/.deps")
         val privateCargoHome = File(privateDeps, "cargo")
         val privateRustupHome = File(privateDeps, "rustup")
         val privateCargo = File(privateCargoHome, "bin/cargo")
@@ -123,7 +174,7 @@ abstract class BuildWasmTypePrunerTask : DefaultTask() {
             "--locked",
             "--manifest-path",
             File(source, "Cargo.toml").absolutePath,
-        ).directory(project.rootDir).inheritIO()
+        ).directory(rootDir).inheritIO()
         builder.environment()["CARGO_TARGET_DIR"] = cargoTarget.absolutePath
         if (configuredCargo == null && privateCargo.isFile) {
             builder.environment()["CARGO_HOME"] = privateCargoHome.absolutePath
@@ -133,10 +184,8 @@ abstract class BuildWasmTypePrunerTask : DefaultTask() {
         val result = builder.start().waitFor()
         if (result != 0) throw GradleException("Failed to build wasm-type-pruner")
 
-        val suffix = if (System.getProperty("os.name").startsWith("Windows", ignoreCase = true)) ".exe" else ""
         val built = File(cargoTarget, "release/wasm-type-pruner$suffix")
         if (!built.isFile) throw GradleException("wasm-type-pruner output not found: $built")
-        val output = outputExecutable.get().asFile
         output.parentFile.mkdirs()
         built.copyTo(output, overwrite = true)
         output.setExecutable(true)
@@ -148,6 +197,7 @@ abstract class BuildWasmTypePrunerTask : DefaultTask() {
  *
  * Registered as `exportWasmtimeExtension` by [WasmtimeExtensionPlugin]. Its primary output is [outputWasm].
  */
+@DisableCachingByDefault(because = "Runs the external Kotlin/Wasm compiler and native wasm-type-pruner")
 abstract class ExportWasmtimeExtensionTask @Inject constructor(
     private val execOperations: ExecOperations,
 ) : DefaultTask() {
@@ -235,7 +285,7 @@ abstract class ExportWasmtimeExtensionTask @Inject constructor(
         if (!linked.isFile) throw GradleException("Kotlin compiler did not emit $linked")
         val stripped = File(temporaryDir, "stripped.wasm")
         stripWasmMetadata(linked, stripped)
-        runTypePruner(typePruner.get().asFile, stripped, outputWasm.get().asFile)
+        runTypePruner(typePruner.get().asFile, stripped, outputWasm.get().asFile, listOf("--import-exception-tag"))
 
         val manifest = outputManifest.get().asFile
         manifest.parentFile.mkdirs()
@@ -254,6 +304,7 @@ abstract class ExportWasmtimeExtensionTask @Inject constructor(
 
 
 /** Assembles the host runtime and resolved extension bundles into generated application resources. */
+@DisableCachingByDefault(because = "Assembles host runtime and extension resources")
 abstract class AssembleWasmtimeHostResourcesTask : DefaultTask() {
     @get:InputDirectory
     @get:PathSensitive(PathSensitivity.RELATIVE)
@@ -313,6 +364,7 @@ abstract class AssembleWasmtimeHostResourcesTask : DefaultTask() {
 
 
 /** Generates strongly typed descriptors for extension artifacts resolved by the host. */
+@DisableCachingByDefault(because = "Generates Kotlin source descriptors from extension manifests")
 abstract class GenerateWasmtimeArtifactsSourceTask : DefaultTask() {
     @get:InputFiles
     @get:PathSensitive(PathSensitivity.RELATIVE)
@@ -421,6 +473,7 @@ private data class RuntimeKlib(
  * Registered as `buildWasmtimeRuntime` by [WasmtimeHostPlugin]. [outputDirectory] contains the ordered runtime
  * modules and `runtime.tsv`, which can be loaded with `loadWasmtimeRuntime(...)` from the runtime library.
  */
+@DisableCachingByDefault(because = "Runs the external Kotlin/Wasm compiler and native wasm-type-pruner")
 abstract class BuildWasmtimeRuntimeTask @Inject constructor(
     private val execOperations: ExecOperations,
 ) : DefaultTask() {
@@ -469,7 +522,7 @@ abstract class BuildWasmtimeRuntimeTask @Inject constructor(
             throw GradleException("Duplicate Wasm runtime KLIB unique names: ${duplicates.keys}")
         }
         val byName = klibs.associateBy(RuntimeKlib::uniqueName)
-        val compileOrder = klibs.sortedWith(compareBy<RuntimeKlib>({ it.uniqueName != "kotlin" }, { it.uniqueName }))
+        val compileOrder = klibs.sortedWith(compareBy({ it.uniqueName != "kotlin" }, { it.uniqueName }))
         val allLibraries = klibs.joinToString(File.pathSeparator) { it.file.absolutePath }
         val compiled = linkedMapOf<String, File>()
 
@@ -512,7 +565,8 @@ abstract class BuildWasmtimeRuntimeTask @Inject constructor(
             val stripped = File(temporaryDir, "stripped-$safe.wasm")
             val pruned = File(temporaryDir, "pruned-$safe.wasm")
             stripWasmMetadata(checkNotNull(compiled[entry.uniqueName]), stripped)
-            runTypePruner(pruner, stripped, pruned)
+            val tagArg = if (entry.uniqueName == "kotlin") "--export-exception-tag" else "--import-exception-tag"
+            runTypePruner(pruner, stripped, pruned, listOf(tagArg))
             processed[entry.uniqueName] = pruned
             actualDependencies[entry.uniqueName] = readImportModules(pruner, pruned)
                 .mapNotNull { module ->
@@ -559,7 +613,7 @@ abstract class BuildWasmtimeRuntimeTask @Inject constructor(
         while (remaining.isNotEmpty()) {
             val ready = remaining.values
                 .filter { entry -> dependencies[entry.uniqueName].orEmpty().all(emitted::contains) }
-                .sortedWith(compareBy<RuntimeKlib>({ it.uniqueName != "kotlin" }, { it.uniqueName }))
+                .sortedWith(compareBy({ it.uniqueName != "kotlin" }, { it.uniqueName }))
             if (ready.isEmpty()) {
                 val unresolved = remaining.keys.associateWith { name ->
                     dependencies[name].orEmpty().filter { it in remaining.keys }

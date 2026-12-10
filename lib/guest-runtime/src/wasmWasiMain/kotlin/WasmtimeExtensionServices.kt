@@ -1,14 +1,16 @@
 @file:OptIn(
-    kotlin.wasm.ExperimentalWasmInterop::class,
-    kotlin.wasm.unsafe.UnsafeWasmMemoryApi::class,
+    ExperimentalWasmInterop::class,
+    UnsafeWasmMemoryApi::class,
 )
 
 package dev.brahmkshatriya.wasmtime.extension
 
 import kotlinx.io.files.Path
 import kotlinx.io.files.SystemFileSystem
+import kotlin.wasm.ExperimentalWasmInterop
 import kotlin.wasm.WasmImport
 import kotlin.wasm.unsafe.Pointer
+import kotlin.wasm.unsafe.UnsafeWasmMemoryApi
 import kotlin.wasm.unsafe.withScopedMemoryAllocator
 
 /** Optional lifecycle implemented by extension entry objects. */
@@ -48,7 +50,7 @@ public object ExtensionStorage {
     }
 }
 
-/** Guest logger routed to the host's [WasmtimeExtensionLogger] capability. */
+/** Guest logger routed to the host's `WasmtimeExtensionLogger` capability. */
 public object ExtensionLog {
     public suspend fun debug(message: String): Unit = write("Debug", message)
     public suspend fun info(message: String): Unit = write("Info", message)
@@ -86,6 +88,23 @@ public data class ExtensionHttpRequest(
         headers = headers + ExtensionHttpHeader(CREDENTIAL_HEADER, name),
     )
 
+    override fun equals(other: Any?): Boolean =
+        this === other || (
+            other is ExtensionHttpRequest &&
+                method == other.method &&
+                url == other.url &&
+                headers == other.headers &&
+                body.contentEquals(other.body)
+            )
+
+    override fun hashCode(): Int {
+        var result = method.hashCode()
+        result = 31 * result + url.hashCode()
+        result = 31 * result + headers.hashCode()
+        result = 31 * result + body.contentHashCode()
+        return result
+    }
+
     public companion object {
         public const val CREDENTIAL_HEADER: String = "X-Wasmtime-Credential"
     }
@@ -97,6 +116,21 @@ public data class ExtensionHttpResponse(
     public val body: ByteArray,
 ) {
     public fun bodyAsText(): String = body.decodeToString()
+
+    override fun equals(other: Any?): Boolean =
+        this === other || (
+            other is ExtensionHttpResponse &&
+                statusCode == other.statusCode &&
+                headers == other.headers &&
+                body.contentEquals(other.body)
+            )
+
+    override fun hashCode(): Int {
+        var result = statusCode
+        result = 31 * result + headers.hashCode()
+        result = 31 * result + body.contentHashCode()
+        return result
+    }
 }
 
 /** First-class HTTP client backed by the host's `ktor_wasi` capability imports. */
@@ -146,8 +180,8 @@ public object ExtensionHttp {
             }
             val status = fields.first().toInt()
             require(status in 100..599) { "Host returned invalid HTTP status $status" }
-            val responseHeaders = fields.drop(1).chunked(2).map { (name, value) ->
-                ExtensionHttpHeader(name, value)
+            val responseHeaders = fields.drop(1).chunked(2).map { pair ->
+                ExtensionHttpHeader(pair[0], pair[1])
             }
 
             val bodyLength = hostResponseBodyLength(handle)

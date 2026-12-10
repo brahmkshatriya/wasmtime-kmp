@@ -14,7 +14,7 @@ wasmtimeExtension {
 kotlin {
     sourceSets.wasmWasiMain.dependencies {
         compileOnly(projects.demo.shared)
-        compileOnly("dev.brahmkshatriya.ktorwasi:ktor-client-wasi:3.6.0")
-        compileOnly("org.jetbrains.kotlinx:kotlinx-io-core:0.9.1")
+        compileOnly("dev.brahmkshatriya.ktorwasi:ktor-client-wasi:3.6.2")
+        compileOnly("org.jetbrains.kotlinx:kotlinx-io-core:0.9.3")
     }
 }

@@ -2,7 +2,7 @@ package dev.brahmkshatriya.wasmtime
 
 internal const val MAX_HTTP_METADATA_BYTES: Int = 64 * 1024
 
-internal data class EncodedHttpResponse(
+internal class EncodedHttpResponse(
     val metadata: ByteArray,
     val body: ByteArray,
 )
@@ -44,8 +44,8 @@ internal fun decodeHttpRequestMetadata(
     return WasmtimeHttpRequest(
         method = fields[0],
         url = fields[1],
-        headers = fields.drop(2).chunked(2).map { (name, value) ->
-            WasmtimeHttpHeader(name, value)
+        headers = fields.drop(2).chunked(2).map { pair ->
+            WasmtimeHttpHeader(pair[0], pair[1])
         },
         body = body,
     )
@@ -72,8 +72,8 @@ internal fun decodeHttpResponseMetadata(
     }
     return WasmtimeHttpResponse(
         statusCode = fields[0].toInt(),
-        headers = fields.drop(1).chunked(2).map { (name, value) ->
-            WasmtimeHttpHeader(name, value)
+        headers = fields.drop(1).chunked(2).map { pair ->
+            WasmtimeHttpHeader(pair[0], pair[1])
         },
         body = body,
     )

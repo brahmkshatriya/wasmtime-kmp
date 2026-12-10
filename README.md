@@ -181,8 +181,11 @@ Extensions can request services from the host instead of implementing privileged
 
 | Capability | Guest API | Purpose |
 | --- | --- | --- |
-| `Http` | `ExtensionHttp` | Network requests through the host |
-| `Credentials` | `credential = "name"` | Host-managed secrets |
+| `Http` | `ExtensionHttp` / Ktor `HttpClient` (`ktor-client-wasi`) | HTTP requests through the host |
+| `WebSockets` | Ktor `HttpClient { install(WebSockets) }` (`ktor-client-wasi`) | Full-duplex `ws://` / `wss://` sessions through the host |
+| `Tcp` | Ktor `aSocket(SelectorManager(...)).tcp()` (`ktor-network`) | Raw TCP client connections and server sockets through the host |
+| `Udp` | Ktor `aSocket(SelectorManager(...)).udp()` (`ktor-network`) | Bound and connected UDP datagram sockets through the host |
+| `Credentials` | `credential = "name"` / `X-Wasmtime-Credential` header | Host-managed secrets injected into HTTP and WebSocket handshakes |
 | `PersistentStorage` | `ExtensionStorage.persistentPath(...)` | Persistent data |
 | `CacheStorage` | `ExtensionStorage.cachePath(...)` | Cache data |
 | `TemporaryStorage` | `ExtensionStorage.temporaryPath(...)` | Temporary files |
@@ -194,7 +197,7 @@ Declare required capabilities in the extension:
 
 ```kotlin
 wasmtimeExtension {
-    capabilities("Http", "PersistentStorage", "Logging")
+    capabilities("Http", "WebSockets", "Tcp", "Udp", "PersistentStorage", "Logging")
 }
 ```
 
@@ -203,12 +206,22 @@ Provide them while loading:
 ```kotlin
 val services = WasmtimeHostServices(
     http = WasmtimeHttpHandler { request -> myHttp(request) },
+    webSocket = WasmtimeWebSocketHandler { request -> myWebSocketConnect(request) },
+    sockets = myWasmtimeSocketHandler,
     storage = WasmtimeExtensionStorage("/my/extensions/example"),
     logger = WasmtimeExtensionLogger { event -> println(event.message) },
 )
 ```
 
 Loading fails early when a declared capability is missing.
+
+### Ktor WebSockets, TCP & UDP
+
+Guest extensions can use standard Ktor networking APIs when the host bundles `dev.brahmkshatriya.ktorwasi:ktor-client-wasi` and `dev.brahmkshatriya.ktorwasi:ktor-network` in `wasmtimeHost { runtimeDependencies { ... } }`:
+
+- **WebSockets (`WasmtimeWebSocketHandler` / `WasmtimeWebSocketSession`)**: bridges Ktor's `WebSockets` client plugin over the existing `ktor_wasi` host imports (`ktor-wasi://websocket`), including `X-Wasmtime-Credential` injection during handshake.
+- **TCP & UDP (`WasmtimeSocketHandler` / `WasmtimeTcpSocket` / `WasmtimeTcpServerSocket` / `WasmtimeUdpSocket`)**: bridges `ktor-network` over `ktor-wasi://socket` using bounded cooperative receive slices (`WasmtimeReceiveResult.Value`, `Closed`, `Timeout`) so single-threaded Wasm coroutines, timers, and cancellation never deadlock.
+- **Errors & cleanup**: throw `WasmtimePermissionDeniedException` (`403`), `WasmtimeTimeoutException` (`408`), or `UnsupportedOperationException` (`501`) from handlers to propagate structured errors back to guest Ktor. All open WebSockets and TCP/UDP handles are automatically closed when `loaded.shutdown()` or `loaded.close()` runs.
 
 ## Callbacks, streams, and Flow
 
@@ -265,7 +278,7 @@ Use limits when running untrusted modules or extensions.
 | JVM on Linux x64 / ARM64 | Yes |
 | Browser / WasmJS | Yes |
 
-Browser/WasmJS keeps each typed extension in a persistent isolated Worker, so guest state and resource handles survive across calls. Worker messaging is asynchronous, so synchronous typed contract members (`fun`, `val`, and `var`) are not supported there; use `suspend` members for calls that cross the Wasm boundary. A hard execution timeout or cancellation terminates that worker session so CPU-bound Wasm cannot continue running in the background.
+Browser/WasmJS keeps each typed extension in a persistent isolated Worker, so guest state and resource handles survive across calls. Worker messaging is asynchronous, so synchronous typed contract members (`fun`, `val`, and `var`) are not supported there; use `suspend` members for calls that cross the Wasm boundary. A hard execution timeout or cancellation terminates that worker session so CPU-bound Wasm cannot continue running in the background. WebSockets are supported on Browser/WasmJS hosts via `WasmtimeWebSocketHandler`; raw TCP/UDP sockets are unavailable in browsers and throw `UnsupportedOperationException` (`501`).
 
 A Browser/WasmJS host import called from a module start function also cannot inspect module-owned exported memory before instantiation has completed.
 

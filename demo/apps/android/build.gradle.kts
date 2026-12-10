@@ -16,8 +16,8 @@ android {
         versionName = "1.0"
     }
 
-    sourceSets.getByName("main").jniLibs.srcDir(
-        project(":lib").layout.buildDirectory.dir("generated/jniLibs").get().asFile
+    sourceSets.getByName("main").jniLibs.directories.add(
+        project(":lib").layout.buildDirectory.dir("generated/jniLibs").get().asFile.absolutePath
     )
 }
 

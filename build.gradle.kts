@@ -110,12 +110,6 @@ tasks.register("publishWasmtimeWindowsX64ToMavenRepository") {
     dependsOn(":lib:publishMingwX64PublicationToWasmtimeRepository")
 }
 
-tasks.register("publishWasmtimeMacosX64ToMavenRepository") {
-    group = "publishing"
-    description = "Publish macOS x64 on an Intel macOS runner."
-    dependsOn(":lib:publishMacosX64PublicationToWasmtimeRepository")
-}
-
 tasks.register("publishWasmtimeMacosArm64ToMavenRepository") {
     group = "publishing"
     description = "Publish macOS ARM64 on an Apple Silicon runner."

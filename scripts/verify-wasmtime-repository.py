@@ -10,7 +10,7 @@ from pathlib import Path
 BASE_GROUP = "dev.brahmkshatriya.wasmtime"
 LIB_TARGETS = (
     "android", "jvm", "wasm-js", "linuxx64", "linuxarm64", "mingwx64",
-    "macosx64", "macosarm64", "iosarm64",
+    "macosarm64", "iosarm64",
 )
 COORDINATES = {
     BASE_GROUP: {
@@ -117,7 +117,7 @@ def main() -> None:
 
     expected = {(group, artifact) for group, artifacts in COORDINATES.items() for artifact in artifacts}
     if args.allow_missing_apple:
-        expected -= {(BASE_GROUP, f"lib-{target}") for target in ("macosx64", "macosarm64", "iosarm64")}
+        expected -= {(BASE_GROUP, f"lib-{target}") for target in ("macosarm64", "iosarm64")}
 
     actual: set[tuple[str, str]] = set()
     base = repository / "dev" / "brahmkshatriya"
@@ -160,7 +160,7 @@ def main() -> None:
             required |= {f"{stem}-sources.jar", f"{stem}-javadoc.jar"}
         if artifact == "lib-android":
             required.add(f"{stem}.aar")
-        elif artifact in {"lib-wasm-js", "lib-linuxx64", "lib-linuxarm64", "lib-mingwx64", "lib-macosx64", "lib-macosarm64", "lib-iosarm64", "guest-runtime-wasm-wasi"}:
+        elif artifact in {"lib-wasm-js", "lib-linuxx64", "lib-linuxarm64", "lib-mingwx64", "lib-macosarm64", "lib-iosarm64", "guest-runtime-wasm-wasi"}:
             required.add(f"{stem}.klib")
         elif not is_marker:
             required.add(f"{stem}.jar")

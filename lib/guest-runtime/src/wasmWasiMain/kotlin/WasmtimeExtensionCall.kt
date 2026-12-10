@@ -113,6 +113,16 @@ public class WasmtimeExtensionCall(
         if (state == PENDING) {
             operation?.cancel(CancellationException("host cancelled extension call"))
             dispatcher.runReady()
+            if (state == PENDING) {
+                operation = null
+                dispatcher.reset()
+                pendingResult = ByteArray(0)
+                resultBytes = ByteArray(0)
+                errorBytes = WasmtimeExtensionExecution.cancelled(
+                    message = "host cancelled extension call",
+                ).payload
+                state = CANCELLED
+            }
         }
         return state
     }

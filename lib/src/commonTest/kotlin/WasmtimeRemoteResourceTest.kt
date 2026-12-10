@@ -52,7 +52,7 @@ class WasmtimeRemoteResourceTest {
         var closed = false
         val handle = runImmediate {
             registry.register(
-                handler = WasmtimeHostResourceHandler { operation, payload ->
+                handler = { operation, payload ->
                     byteArrayOf(operation.toByte()) + payload
                 },
                 close = { closed = true },

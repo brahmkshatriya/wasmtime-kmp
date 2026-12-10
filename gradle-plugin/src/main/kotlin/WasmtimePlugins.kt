@@ -13,7 +13,6 @@ import org.gradle.api.attributes.LibraryElements
 import org.gradle.api.attributes.Usage
 import org.gradle.api.attributes.java.TargetJvmEnvironment
 import org.gradle.api.file.ConfigurableFileCollection
-import org.gradle.api.file.Directory
 import org.gradle.api.model.ObjectFactory
 import org.gradle.api.plugins.ExtensionAware
 import org.gradle.api.provider.Property
@@ -21,7 +20,6 @@ import org.gradle.api.provider.Provider
 import org.gradle.api.file.RegularFile
 import org.gradle.api.tasks.TaskProvider
 import org.gradle.api.Task
-import org.gradle.kotlin.dsl.create
 import org.gradle.kotlin.dsl.dependencies
 import org.gradle.kotlin.dsl.getByType
 import org.gradle.kotlin.dsl.named
@@ -36,7 +34,7 @@ private val SDK_VERSION: String =
 private val GUEST_RUNTIME_COORDINATE: String
     get() = "dev.brahmkshatriya.wasmtime:guest-runtime:$SDK_VERSION"
 private const val SERIALIZATION_CBOR_COORDINATE: String =
-    "org.jetbrains.kotlinx:kotlinx-serialization-cbor:1.11.0"
+    "org.jetbrains.kotlinx:kotlinx-serialization-cbor:1.13.0"
 private val WASMTIME_ARTIFACT_ATTRIBUTE: Attribute<String> =
     Attribute.of("dev.brahmkshatriya.wasmtime.artifact", String::class.java)
 
@@ -136,7 +134,7 @@ public class WasmtimeDependencyCollector internal constructor(
  * ```
  */
 public open class WasmtimeExtensionSettings internal constructor(
-    private val project: Project,
+    project: Project,
     objects: ObjectFactory,
     compileOnlyConfiguration: Configuration,
     settings: WasmtimeSettings,
@@ -264,13 +262,13 @@ private fun Project.contractToolClasspath(): Configuration {
         isCanBeResolved = true
         description = "Isolated Kotlin KLIB ABI reader used by generated Wasmtime contracts."
     }.also { configuration ->
-        dependencies.add(configuration.name, "org.jetbrains.kotlin:kotlin-compiler-embeddable:2.4.20")
+        dependencies.add(configuration.name, "org.jetbrains.kotlin:kotlin-compiler-embeddable:2.5.0")
     }
 }
 
 private data class TypePrunerRegistration(
     val task: TaskProvider<out Task>,
-    val output: org.gradle.api.provider.Provider<RegularFile>,
+    val output: Provider<RegularFile>,
 )
 
 private fun Project.registerTypePruner(): TypePrunerRegistration {
@@ -286,6 +284,11 @@ private fun Project.registerTypePruner(): TypePrunerRegistration {
             group = "wasmtime"
             description = "Builds the shared GC type-pruning helper used for Wasmtime Wasm artifacts."
             rustVersion.convention(root.providers.environmentVariable("WASMTIME_RUST_VERSION").orElse("1.97.0"))
+            prebuiltExecutable.convention(
+                root.providers.gradleProperty("wasmtimeTypePruner")
+                    .orElse(root.providers.environmentVariable("WASMTIME_TYPE_PRUNER"))
+            )
+            rootProjectDirectory.convention(root.layout.projectDirectory)
             outputExecutable.convention(output)
         }
     }
@@ -302,6 +305,7 @@ private fun Project.registerTypePruner(): TypePrunerRegistration {
 class WasmtimeExtensionPlugin : Plugin<Project> {
     @OptIn(ExperimentalWasmDsl::class)
     override fun apply(project: Project) = with(project) {
+        val projectName = name
         pluginManager.apply("org.jetbrains.kotlin.multiplatform")
         val sharedSettings = wasmtimeSettings()
         val contractTool = contractToolClasspath()
@@ -310,7 +314,6 @@ class WasmtimeExtensionPlugin : Plugin<Project> {
             if (targets.findByName("wasmWasi") == null) {
                 wasmWasi {
                     wasmtime()
-                    nodejs()
                 }
             }
         }
@@ -324,8 +327,8 @@ class WasmtimeExtensionPlugin : Plugin<Project> {
             compileOnly,
             sharedSettings,
         )
-        settings.extensionId.convention(project.name)
-        settings.displayName.convention(project.name)
+        settings.extensionId.convention(projectName)
+        settings.displayName.convention(projectName)
         settings.extensionVersion.convention(providers.provider { project.version.toString() })
         settings.apiVersion.convention(2)
         settings.capabilities.convention(emptyList())
@@ -357,7 +360,7 @@ class WasmtimeExtensionPlugin : Plugin<Project> {
             description = "Kotlin/Wasm compiler used for the extension's open-world export link."
         }
         dependencies {
-            add(compiler.name, "org.jetbrains.kotlin:kotlin-compiler-embeddable:2.4.20")
+            add(compiler.name, "org.jetbrains.kotlin:kotlin-compiler-embeddable:2.5.0")
         }
 
         val pruner = registerTypePruner()
@@ -485,7 +488,7 @@ class WasmtimeHostPlugin : Plugin<Project> {
             description = "Kotlin/Wasm compiler used to split the host runtime into open-world modules."
         }
         dependencies {
-            add(compiler.name, "org.jetbrains.kotlin:kotlin-compiler-embeddable:2.4.20")
+            add(compiler.name, "org.jetbrains.kotlin:kotlin-compiler-embeddable:2.5.0")
         }
 
         val pruner = registerTypePruner()
@@ -543,6 +546,5 @@ class WasmtimeHostPlugin : Plugin<Project> {
                 }
             }
         }
-        Unit
     }
 }

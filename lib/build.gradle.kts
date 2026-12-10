@@ -21,7 +21,6 @@ version = providers.gradleProperty("VERSION")
 val slimWasmtimeLinux = project.file("src/native/.deps/slim/x86_64-linux/lib/libwasmtime.a")
 val slimWasmtimeLinuxArm64 = project.file("src/native/.deps/slim/aarch64-linux/lib/libwasmtime.a")
 val slimWasmtimeWindowsX64 = project.file("src/native/.deps/slim/x86_64-windows-gnu/lib/libwasmtime.a")
-val slimWasmtimeMacosX64 = project.file("src/native/.deps/slim/x86_64-macos/lib/libwasmtime.a")
 val slimWasmtimeMacosArm64 = project.file("src/native/.deps/slim/aarch64-macos/lib/libwasmtime.a")
 val slimWasmtimeIosArm64 = project.file("src/native/.deps/slim/aarch64-ios/lib/libwasmtime.a")
 val slimWasmtimeAndroidArm64 = project.file("src/native/.deps/slim/aarch64-android/lib/libwasmtime.a")
@@ -65,15 +64,6 @@ val buildSlimWasmtimeWindows = tasks.register<Exec>("buildSlimWasmtimeWindows") 
     outputs.files(slimWasmtimeWindowsX64, slimWasmtimeWindowsX64.resolveSibling("build.stamp"))
 }
 
-val buildSlimWasmtimeMacosX64 = tasks.register<Exec>("buildSlimWasmtimeMacosX64") {
-    workingDir(rootProject.projectDir)
-    commandLine(wasmtimeBash.get(), project.file("src/native/build-slim-wasmtime.sh"), "macos-x64")
-    inputs.file(project.file("src/native/build-slim-wasmtime.sh"))
-    inputs.property("wasmtimeVersion", wasmtimeVersion)
-    inputs.property("rustVersion", wasmtimeRustVersion)
-    inputs.property("compilerOptLevel", wasmtimeCompilerOptLevel)
-    outputs.files(slimWasmtimeMacosX64, slimWasmtimeMacosX64.resolveSibling("build.stamp"))
-}
 
 val buildSlimWasmtimeMacosArm64 = tasks.register<Exec>("buildSlimWasmtimeMacosArm64") {
     workingDir(rootProject.projectDir)
@@ -126,7 +116,7 @@ tasks.register("buildSlimWasmtime") {
     description = "Build compact Wasmtime archives for all native targets."
     dependsOn(buildSlimWasmtimeLinux, buildSlimWasmtimeLinuxArm64, buildSlimWasmtimeWindows, buildSlimWasmtimeAndroid)
     if (System.getProperty("os.name").lowercase().contains("mac")) {
-        dependsOn(buildSlimWasmtimeMacosX64, buildSlimWasmtimeMacosArm64, buildSlimWasmtimeIosArm64)
+        dependsOn(buildSlimWasmtimeMacosArm64, buildSlimWasmtimeIosArm64)
     }
 }
 
@@ -217,9 +207,6 @@ fun registerAppleNativeBridge(name: String, command: String, archive: File, outp
         )
     }
 
-val buildMacosX64NativeBridge = registerAppleNativeBridge(
-    "buildMacosX64NativeBridge", "macos-x64", slimWasmtimeMacosX64, "macosX64", buildSlimWasmtimeMacosX64,
-)
 val buildMacosArm64NativeBridge = registerAppleNativeBridge(
     "buildMacosArm64NativeBridge", "macos-arm64", slimWasmtimeMacosArm64, "macosArm64", buildSlimWasmtimeMacosArm64,
 )
@@ -438,6 +425,9 @@ nativeJvmElements("jvmLinuxArm64NativeElements", "linux-arm64", jvmLinuxArm64Nat
 
 kotlin {
     jvmToolchain(21)
+    compilerOptions {
+        freeCompilerArgs.add("-Xexpect-actual-classes")
+    }
     android {
         namespace = "dev.brahmkshatriya.wasmtime"
         compileSdk = libs.versions.compileSdk.get().toInt()
@@ -495,21 +485,6 @@ kotlin {
             }
         }
     }
-    macosX64 {
-        compilations.getByName("main") {
-            cinterops.create("wasmtimeKmp") {
-                header(project.file("src/native/wasmtime_kmp.h"))
-                defFile(project.file("src/native/wasmtimeKmpApple.def"))
-                packageName("dev.brahmkshatriya.wasmtime.cinterop")
-                val nativeDir = layout.buildDirectory.dir("native/macosX64").get().asFile
-                extraOpts(
-                    "-libraryPath", nativeDir.absolutePath,
-                    "-staticLibrary", "libwasmtime_kmp_bridge.a",
-                    "-staticLibrary", "libwasmtime.a",
-                )
-            }
-        }
-    }
 
     macosArm64 {
         compilations.getByName("main") {
@@ -554,7 +529,6 @@ kotlin {
             "linuxX64Main",
             "linuxArm64Main",
             "mingwX64Main",
-            "macosX64Main",
             "macosArm64Main",
             "iosArm64Main",
         ).forEach { sourceSetName ->
@@ -576,7 +550,6 @@ kotlin {
             "linuxX64Test",
             "linuxArm64Test",
             "mingwX64Test",
-            "macosX64Test",
             "macosArm64Test",
             "iosArm64Test",
         ).forEach { getByName(it).dependsOn(nativeHostTest) }
@@ -619,22 +592,21 @@ tasks.matching { it.name == "cinteropWasmtimeKmpLinuxArm64" }.configureEach {
 tasks.matching { it.name == "cinteropWasmtimeKmpMingwX64" }.configureEach {
     useEmbeddedNativeArchives(buildWindowsNativeBridge, "mingwX64")
 }
-tasks.matching { it.name == "cinteropWasmtimeKmpMacosX64" }.configureEach {
-    useEmbeddedNativeArchives(buildMacosX64NativeBridge, "macosX64")
-}
-tasks.matching { it.name == "cinteropWasmtimeKmpMacosArm64" }.configureEach {
-    useEmbeddedNativeArchives(buildMacosArm64NativeBridge, "macosArm64")
-}
-tasks.matching { it.name == "cinteropWasmtimeKmpIosArm64" }.configureEach {
-    useEmbeddedNativeArchives(buildIosArm64NativeBridge, "iosArm64")
+if (System.getProperty("os.name").lowercase().contains("mac")) {
+    tasks.matching { it.name == "cinteropWasmtimeKmpMacosArm64" }.configureEach {
+        useEmbeddedNativeArchives(buildMacosArm64NativeBridge, "macosArm64")
+    }
+    tasks.matching { it.name == "cinteropWasmtimeKmpIosArm64" }.configureEach {
+        useEmbeddedNativeArchives(buildIosArm64NativeBridge, "iosArm64")
+    }
 }
 
 val verifyAppleNativeLink = tasks.register("verifyAppleNativeLink") {
     group = "verification"
-    description = "Link macOS x64/ARM64 and iOS ARM64 native smoke tests on a macOS/Xcode host."
+    description = "Link macOS ARM64 and iOS ARM64 native smoke tests on a macOS/Xcode host."
     onlyIf { System.getProperty("os.name").lowercase().contains("mac") }
     if (System.getProperty("os.name").lowercase().contains("mac")) {
-        dependsOn("linkDebugTestMacosX64", "linkDebugTestMacosArm64", "linkDebugTestIosArm64")
+        dependsOn("linkDebugTestMacosArm64", "linkDebugTestIosArm64")
     }
 }
 

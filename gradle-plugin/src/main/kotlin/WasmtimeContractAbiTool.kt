@@ -153,7 +153,7 @@ private fun readContract(contractFqName: String, files: Set<File>): List<ToolMet
         }
     }
     val methods = (functionMethods + propertyMethods).sortedWith(
-        compareBy<ToolMethod>(ToolMethod::name).thenBy { it.kind.ordinal }
+        compareBy(ToolMethod::name).thenBy { it.kind.ordinal }
     )
 
     val reservedMethodIds = setOf(Int.MIN_VALUE, Int.MIN_VALUE + 1, Int.MIN_VALUE + 2)

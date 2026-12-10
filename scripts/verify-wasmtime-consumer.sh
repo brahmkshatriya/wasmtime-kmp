@@ -33,7 +33,7 @@ rootProject.name = "wasmtime-host-consumer"
 EOF
 cat > "$work/build.gradle.kts" <<EOF
 plugins {
-    kotlin("multiplatform") version "2.4.20"
+    kotlin("multiplatform") version "2.5.0"
 }
 
 kotlin {

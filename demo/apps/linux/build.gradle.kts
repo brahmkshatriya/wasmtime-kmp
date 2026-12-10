@@ -39,10 +39,11 @@ kotlin {
 
     sourceSets {
         val commonMain = getByName("commonMain")
+        val desktopNativeMain = getByName("desktopNativeMain")
         val linuxMain = maybeCreate("linuxMain").apply { dependsOn(commonMain) }
         getByName("linuxX64Main").dependsOn(linuxMain)
         getByName("linuxArm64Main").dependsOn(linuxMain)
-        linuxMain.dependencies {
+        desktopNativeMain.dependencies {
             implementation(projects.demo.client)
             implementation(libs.bundles.compose.native)
             implementation(libs.compose.native.desktop)

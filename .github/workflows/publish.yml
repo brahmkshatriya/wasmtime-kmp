@@ -433,47 +433,6 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  macos_x64:
-    name: Build macOS x64 repository
-    needs: prepare
-    runs-on: macos-15-intel
-    timeout-minutes: 120
-    steps:
-      - uses: actions/checkout@v7.0.1
-      - uses: actions/setup-java@v6.0.1
-        with:
-          distribution: temurin
-          java-version: 21
-      - uses: gradle/actions/setup-gradle@v6
-      - uses: actions/cache@v4
-        with:
-          path: |
-            lib/src/native/.deps/cargo
-            lib/src/native/.deps/rustup
-            lib/src/native/.deps/slim/x86_64-macos
-            lib/src/native/.deps/slim-target/x86_64-macos
-          key: wasmtime-macos-x64-${{ env.WASMTIME_VERSION }}-rust-${{ env.WASMTIME_RUST_VERSION }}-${{ hashFiles('lib/src/native/build-slim-wasmtime.sh') }}
-      - name: Publish macOS x64 artifact
-        shell: bash
-        env:
-          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
-        run: |
-          set -euo pipefail
-          test "$(uname -m)" = "x86_64"
-          repository="$GITHUB_WORKSPACE/release/macos-x64-repository"
-          rm -rf "$repository"
-          export WASMTIME_MAVEN_REPOSITORY="$repository"
-          ./gradlew --no-daemon --stacktrace --no-configuration-cache \
-            "-PVERSION=$RELEASE_VERSION" \
-            publishWasmtimeMacosX64ToMavenRepository
-          test -s "$repository/dev/brahmkshatriya/wasmtime/lib-macosx64/$RELEASE_VERSION/lib-macosx64-$RELEASE_VERSION.klib"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: wasmtime-kmp-repo-macos-x64-${{ needs.prepare.outputs.version }}
-          path: release/macos-x64-repository
-          if-no-files-found: error
-          retention-days: 7
-
   macos_arm64:
     name: Build macOS ARM64 repository
     needs: prepare
@@ -565,7 +524,6 @@ jobs:
       - linux_x64
       - linux_arm64
       - windows_x64
-      - macos_x64
       - macos_arm64
       - ios_arm64
     runs-on: ubuntu-24.04
@@ -587,7 +545,7 @@ jobs:
         run: |
           set -euo pipefail
           mapfile -t shards < <(find release/shards -mindepth 1 -maxdepth 1 -type d -print | sort)
-          test "${#shards[@]}" -eq 8
+          test "${#shards[@]}" -eq 7
           python3 scripts/merge-wasmtime-repositories.py \
             release/maven-repository "${shards[@]}"
           python3 scripts/verify-wasmtime-repository.py \

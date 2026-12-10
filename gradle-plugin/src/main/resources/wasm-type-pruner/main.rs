@@ -9,9 +9,71 @@ use std::{
 
 use wasm_encoder::{
     reencode::{Error, Reencode},
-    Module, TypeSection,
+    EntityType, ExportKind, ExportSection, ImportSection, Module, SectionId, TagSection,
+    TypeSection,
 };
-use wasmparser::{Parser, Payload, RecGroup};
+use wasmparser::{ExternalKind, Parser, Payload, RecGroup, TagType, TypeRef};
+
+const KOTLIN_MODULE_NAME: &str = "<kotlin>";
+const KOTLIN_EXCEPTION_TAG_EXPORT: &str = "__wasmtime_kotlin_exception_tag";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExceptionTagMode {
+    Preserve,
+    Export,
+    Import,
+}
+
+struct TagInspection {
+    imported_tags: usize,
+    defined_tags: Vec<TagType>,
+    has_import_section: bool,
+    has_export_section: bool,
+    already_exports_kotlin_tag: bool,
+}
+
+fn inspect_tags(bytes: &[u8]) -> Result<TagInspection, Box<dyn StdError>> {
+    let mut inspection = TagInspection {
+        imported_tags: 0,
+        defined_tags: Vec::new(),
+        has_import_section: false,
+        has_export_section: false,
+        already_exports_kotlin_tag: false,
+    };
+
+    for payload in Parser::new(0).parse_all(bytes) {
+        match payload? {
+            Payload::ImportSection(section) => {
+                inspection.has_import_section = true;
+                for import in section.into_imports() {
+                    let import = import?;
+                    if matches!(import.ty, TypeRef::Tag(_)) {
+                        inspection.imported_tags += 1;
+                    }
+                }
+            }
+            Payload::TagSection(section) => {
+                for tag in section {
+                    inspection.defined_tags.push(tag?);
+                }
+            }
+            Payload::ExportSection(section) => {
+                inspection.has_export_section = true;
+                for export in section {
+                    let export = export?;
+                    if export.kind == ExternalKind::Tag
+                        && export.name == KOTLIN_EXCEPTION_TAG_EXPORT
+                    {
+                        inspection.already_exports_kotlin_tag = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok(inspection)
+}
 
 #[derive(Default)]
 struct TypeReferenceCollector {
@@ -43,6 +105,12 @@ impl Reencode for TypeReferenceCollector {
 struct TypePruner {
     type_map: Vec<u32>,
     keep_groups: Vec<bool>,
+    export_exception_tag: bool,
+    import_exception_tag: Option<TagType>,
+    has_import_section: bool,
+    has_export_section: bool,
+    tag_imported: bool,
+    tag_exported: bool,
 }
 
 impl Reencode for TypePruner {
@@ -64,6 +132,92 @@ impl Reencode for TypePruner {
             if self.keep_groups[group_index] {
                 self.parse_recursive_type_group(types.ty(), group)?;
             }
+        }
+        Ok(())
+    }
+
+    fn parse_import_section(
+        &mut self,
+        imports: &mut ImportSection,
+        section: wasmparser::ImportSectionReader<'_>,
+    ) -> Result<(), Error<Self::Error>> {
+        wasm_encoder::reencode::utils::parse_import_section(self, imports, section)?;
+        if let Some(tag_ty) = self.import_exception_tag {
+            let encoded_tag = self.tag_type(tag_ty)?;
+            imports.import(
+                KOTLIN_MODULE_NAME,
+                KOTLIN_EXCEPTION_TAG_EXPORT,
+                EntityType::Tag(encoded_tag),
+            );
+            self.tag_imported = true;
+        }
+        Ok(())
+    }
+
+    fn parse_tag_section(
+        &mut self,
+        tags: &mut TagSection,
+        section: wasmparser::TagSectionReader<'_>,
+    ) -> Result<(), Error<Self::Error>> {
+        if self.import_exception_tag.is_some() {
+            Ok(())
+        } else {
+            wasm_encoder::reencode::utils::parse_tag_section(self, tags, section)
+        }
+    }
+
+    fn parse_export_section(
+        &mut self,
+        exports: &mut ExportSection,
+        section: wasmparser::ExportSectionReader<'_>,
+    ) -> Result<(), Error<Self::Error>> {
+        wasm_encoder::reencode::utils::parse_export_section(self, exports, section)?;
+        if self.export_exception_tag {
+            exports.export(KOTLIN_EXCEPTION_TAG_EXPORT, ExportKind::Tag, 0);
+            self.tag_exported = true;
+        }
+        Ok(())
+    }
+
+    fn intersperse_section_hook(
+        &mut self,
+        module: &mut Module,
+        _after: Option<SectionId>,
+        before: Option<SectionId>,
+    ) -> Result<(), Error<Self::Error>> {
+        if !self.has_import_section
+            && !self.tag_imported
+            && before != Some(SectionId::Type)
+            && let Some(tag_ty) = self.import_exception_tag
+        {
+            let mut imports = ImportSection::new();
+            let encoded_tag = self.tag_type(tag_ty)?;
+            imports.import(
+                KOTLIN_MODULE_NAME,
+                KOTLIN_EXCEPTION_TAG_EXPORT,
+                EntityType::Tag(encoded_tag),
+            );
+            module.section(&imports);
+            self.tag_imported = true;
+        }
+        if !self.has_export_section
+            && self.export_exception_tag
+            && !self.tag_exported
+            && matches!(
+                before,
+                None | Some(
+                    SectionId::Start
+                        | SectionId::Element
+                        | SectionId::DataCount
+                        | SectionId::Code
+                        | SectionId::Data
+                )
+            )
+        {
+            let mut exports = ExportSection::new();
+            exports.export(KOTLIN_EXCEPTION_TAG_EXPORT, ExportKind::Tag, 0);
+            module.section(&exports);
+            self.tag_exported = true;
         }
         Ok(())
     }
@@ -168,12 +322,31 @@ fn build_prune_plan(bytes: &[u8]) -> Result<PrunePlan, Box<dyn StdError>> {
     })
 }
 
-fn prune(input: &Path, output: &Path) -> Result<(), Box<dyn StdError>> {
+fn prune(input: &Path, output: &Path, mode: ExceptionTagMode) -> Result<(), Box<dyn StdError>> {
     let bytes = fs::read(input)?;
+    let inspection = inspect_tags(&bytes)?;
     let plan = build_prune_plan(&bytes)?;
+    let export_exception_tag = mode == ExceptionTagMode::Export
+        && inspection.imported_tags == 0
+        && inspection.defined_tags.len() == 1
+        && !inspection.already_exports_kotlin_tag;
+    let import_exception_tag = if mode == ExceptionTagMode::Import
+        && inspection.imported_tags == 0
+        && inspection.defined_tags.len() == 1
+    {
+        Some(inspection.defined_tags[0])
+    } else {
+        None
+    };
     let mut pruner = TypePruner {
         type_map: plan.type_map,
         keep_groups: plan.keep_groups,
+        export_exception_tag,
+        import_exception_tag,
+        has_import_section: inspection.has_import_section,
+        has_export_section: inspection.has_export_section,
+        tag_imported: false,
+        tag_exported: false,
     };
     let mut module = Module::new();
     pruner.parse_core_module(&mut module, Parser::new(0), &bytes)?;
@@ -225,12 +398,13 @@ fn print_import_modules(input: &Path) -> Result<(), Box<dyn StdError>> {
 fn main() -> Result<(), Box<dyn StdError>> {
     let mut args = env::args_os();
     let program = args.next().unwrap_or_default();
-    let first = args.next().ok_or_else(|| {
+    let usage = || {
         format!(
-            "usage: {} <input.wasm> <output.wasm> | imports <input.wasm>",
+            "usage: {} <input.wasm> <output.wasm> [--export-exception-tag|--import-exception-tag] | imports <input.wasm>",
             Path::new(&program).display()
         )
-    })?;
+    };
+    let first = args.next().ok_or_else(&usage)?;
     if first == "imports" {
         let input = args.next().ok_or("imports requires <input.wasm>")?;
         if args.next().is_some() {
@@ -238,14 +412,17 @@ fn main() -> Result<(), Box<dyn StdError>> {
         }
         return print_import_modules(Path::new(&input));
     }
-    let output = args.next().ok_or_else(|| {
-        format!(
-            "usage: {} <input.wasm> <output.wasm> | imports <input.wasm>",
-            Path::new(&program).display()
-        )
-    })?;
+    let output = args.next().ok_or_else(&usage)?;
+    let mode = match args.next() {
+        None => ExceptionTagMode::Preserve,
+        Some(flag) if flag == "--export-exception-tag" => ExceptionTagMode::Export,
+        Some(flag) if flag == "--import-exception-tag" => ExceptionTagMode::Import,
+        Some(other) => {
+            return Err(format!("unknown option: {}", Path::new(&other).display()).into());
+        }
+    };
     if args.next().is_some() {
-        return Err("prune accepts exactly an input and output".into());
+        return Err("prune accepts at most one option after <input.wasm> <output.wasm>".into());
     }
-    prune(Path::new(&first), Path::new(&output))
+    prune(Path::new(&first), Path::new(&output), mode)
 }

@@ -205,14 +205,22 @@ private class JniWasmtimeI32Function(
             NativeWasmtime.nativeCallResolvedI32AsyncStart(current, first, second)
         }
         check(future != 0L) { "failed to create Wasmtime async call" }
+        var completed = false
         try {
             while (true) {
                 val value = NativeWasmtime.nativeCallResolvedI32AsyncPoll(future)
-                if (value != NativeWasmtime.ASYNC_PENDING) return value.toInt()
+                if (value != NativeWasmtime.ASYNC_PENDING) {
+                    completed = true
+                    return value.toInt()
+                }
                 httpBridge?.awaitProgress() ?: yield()
             }
         } finally {
-            NativeWasmtime.nativeCallResolvedI32AsyncClose(future)
+            try {
+                if (!completed) httpBridge?.cancelCurrent()
+            } finally {
+                NativeWasmtime.nativeCallResolvedI32AsyncClose(future)
+            }
         }
     }
 

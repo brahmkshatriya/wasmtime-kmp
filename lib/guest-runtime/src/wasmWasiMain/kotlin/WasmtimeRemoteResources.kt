@@ -37,19 +37,21 @@ public object ExtensionRemoteResources {
 
     /** Registers a callback using the standard callback operation. */
     public fun registerCallback(callback: suspend (ByteArray) -> ByteArray): Long =
-        register(WasmtimeGuestResourceHandler { operation, payload ->
-            require(operation == WasmtimeRemoteResourceOperation.CALL) {
-                "unsupported callback resource operation: $operation"
-            }
-            callback(payload)
-        })
+        register(
+            handler = { operation, payload ->
+                require(operation == WasmtimeRemoteResourceOperation.CALL) {
+                    "unsupported callback resource operation: $operation"
+                }
+                callback(payload)
+            },
+        )
 
     /** Registers a pull stream. A `null` item is encoded as end-of-stream. */
     public fun registerStream(
         next: suspend () -> ByteArray?,
         close: suspend () -> Unit = {},
     ): Long = register(
-        handler = WasmtimeGuestResourceHandler { operation, _ ->
+        handler = { operation, _ ->
             require(operation == WasmtimeRemoteResourceOperation.NEXT) {
                 "unsupported stream resource operation: $operation"
             }

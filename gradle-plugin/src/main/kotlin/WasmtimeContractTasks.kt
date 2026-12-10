@@ -12,10 +12,9 @@ import org.gradle.api.tasks.Classpath
 import org.gradle.api.tasks.Input
 import org.gradle.api.tasks.Optional
 import org.gradle.api.tasks.OutputDirectory
-import org.gradle.api.tasks.PathSensitive
-import org.gradle.api.tasks.PathSensitivity
 import org.gradle.api.tasks.TaskAction
 import org.gradle.process.ExecOperations
+import org.gradle.work.DisableCachingByDefault
 
 private const val ABI_ARGUMENT_PREPARE = "__wasmtime_extension_argument_prepare"
 private const val ABI_ARGUMENT_BYTE = "__wasmtime_extension_argument_byte"
@@ -50,6 +49,7 @@ private enum class ContractMemberKind {
  * Registered automatically by [WasmtimeExtensionPlugin]; extension authors configure
  * [WasmtimeExtensionSettings.contractInterface] and [WasmtimeExtensionSettings.implementationClass] instead.
  */
+@DisableCachingByDefault(because = "Invokes isolated KLIB ABI reader in an external JVM process")
 abstract class GenerateWasmtimeExtensionAdapterTask @Inject constructor(
     private val execOperations: ExecOperations,
 ) : DefaultTask() {
@@ -254,6 +254,7 @@ abstract class GenerateWasmtimeExtensionAdapterTask @Inject constructor(
  * Registered automatically by [WasmtimeHostPlugin]; consumers normally configure
  * [WasmtimeHostSettings.contractInterface] rather than this task directly.
  */
+@DisableCachingByDefault(because = "Invokes isolated KLIB ABI reader in an external JVM process")
 abstract class GenerateWasmtimeHostProxyTask @Inject constructor(
     private val execOperations: ExecOperations,
 ) : DefaultTask() {

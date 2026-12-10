@@ -1,8 +1,7 @@
-@file:OptIn(kotlin.js.ExperimentalWasmJsInterop::class)
+@file:OptIn(ExperimentalWasmJsInterop::class)
 
 package dev.brahmkshatriya.wasmtime
 
-import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlin.js.ExperimentalWasmJsInterop
 import kotlin.js.JsAny
@@ -133,7 +132,7 @@ private fun workerHttpPromise(
 
 private suspend fun JsAny.awaitWorkerBytes(): ByteArray =
     suspendCancellableCoroutine { continuation ->
-        jsExtensionWorkerTaskPromise(this).then<JsAny?>(
+        val _ = jsExtensionWorkerTaskPromise(this).then<JsAny?>(
             onFulfilled = { value ->
                 if (continuation.isActive) continuation.resume(value.toKotlinByteArray()) { _, _, _ -> }
                 null
@@ -462,7 +461,7 @@ private fun JsAny.toKotlinByteArray(): ByteArray {
 
 private suspend fun Promise<JsAny>.awaitInt(): Int =
     suspendCancellableCoroutine { continuation ->
-        then<JsAny?>(
+        val _ = then<JsAny?>(
             onFulfilled = { value ->
                 if (continuation.isActive) {
                     continuation.resume(jsToInt(value)) { _, _, _ -> }

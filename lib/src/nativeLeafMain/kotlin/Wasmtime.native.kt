@@ -403,6 +403,7 @@ private class NativeWasmtimeI32Function(
                 started
             }
         }
+        var completed = false
         try {
             while (true) {
                 val polled = memScoped {
@@ -418,11 +419,18 @@ private class NativeWasmtimeI32Function(
                         else -> Result.failure(consumeWasmtimeError(error.value))
                     }
                 }
-                if (polled != null) return polled.getOrThrow()
+                if (polled != null) {
+                    completed = true
+                    return polled.getOrThrow()
+                }
                 httpBridge?.awaitProgress() ?: yield()
             }
         } finally {
-            wasmtime_kmp_func_i32_2_call_async_close(future)
+            try {
+                if (!completed) httpBridge?.cancelCurrent()
+            } finally {
+                wasmtime_kmp_func_i32_2_call_async_close(future)
+            }
         }
     }
 
@@ -563,7 +571,7 @@ private fun nativeHostImportInvoke(
 }
 
 private fun nativeHostImportsDispose(userData: COpaquePointer?) {
-    if (userData != null) userData.asStableRef<NativeImportsBridge>().dispose()
+    userData?.asStableRef<NativeImportsBridge>()?.dispose()
 }
 
 private fun writeNativeError(
@@ -714,8 +722,14 @@ private class NativeHttpBridge(
         currentOperation.load()?.awaitCompletion() ?: yield()
     }
 
+    fun cancelCurrent() {
+        val operation = currentOperation.load() ?: return
+        val _ = currentOperation.compareAndSet(operation, null)
+        operation.job.cancel()
+    }
+
     fun release(operation: NativeHttpOperation) {
-        currentOperation.compareAndSet(operation, null)
+        val _ = currentOperation.compareAndSet(operation, null)
     }
 
     fun close() {
@@ -749,7 +763,6 @@ private class NativeHttpOperation(
     suspend fun awaitCompletion() = completion.await()
 }
 
-@OptIn(ExperimentalAtomicApi::class)
 private fun nativeHttpExecuteStart(
     userData: COpaquePointer?,
     requestMetadata: CPointer<UByteVar>?,
@@ -812,9 +825,7 @@ private fun nativeHttpExecuteDispose(
     val stable = operationPointer.asStableRef<NativeHttpOperation>()
     val operation = stable.get()
     operation.job.cancel()
-    if (userData != null) {
-        userData.asStableRef<NativeHttpBridge>().get().release(operation)
-    }
+    userData?.asStableRef<NativeHttpBridge>()?.get()?.release(operation)
     stable.dispose()
 }
 

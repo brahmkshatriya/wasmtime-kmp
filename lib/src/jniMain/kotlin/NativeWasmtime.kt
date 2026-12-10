@@ -264,6 +264,14 @@ internal class JniHttpHandlerBridge(
         if (currentOperation === operation) currentOperation = null
     }
 
+    fun cancelCurrent() {
+        val operation = currentOperation
+        if (operation != null) {
+            if (currentOperation === operation) currentOperation = null
+            operation.cancel()
+        }
+    }
+
     @Suppress("unused") // Called from JNI.
     fun close() {
         currentOperation?.cancel()

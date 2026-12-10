@@ -25,8 +25,8 @@ kotlin {
     sourceSets.linuxX64Main.dependencies {
         implementation(projects.lib)
         implementation(libs.kotlin.coroutines.core)
-        implementation("io.ktor:ktor-client-core:3.6.0")
-        implementation("io.ktor:ktor-client-curl:3.6.0")
-        implementation("org.jetbrains.kotlinx:kotlinx-io-core:0.9.1")
+        implementation("io.ktor:ktor-client-core:3.6.2")
+        implementation("io.ktor:ktor-client-curl:3.6.2")
+        implementation("org.jetbrains.kotlinx:kotlinx-io-core:0.9.3")
     }
 }
