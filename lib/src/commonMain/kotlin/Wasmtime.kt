@@ -441,9 +441,21 @@ public class WasmtimeInstance internal constructor(
     private val activeUses = AtomicInt(0)
     private val closing = AtomicInt(0)
     private val platformClosed = AtomicInt(0)
+    private val extensionStarted = AtomicInt(0)
     private val i32Functions = mutableMapOf<String, WasmtimeI32Function>()
     private val functions = mutableMapOf<Pair<String, WasmtimeFunctionType>, WasmtimeFunction>()
     private val memories = mutableMapOf<String, WasmtimeMemory>()
+
+    internal fun ensureExtensionStarted() {
+        if (!extensionStarted.compareAndSet(0, 1)) return
+        val start = try {
+            function("_start", WasmtimeFunctionType())
+        } catch (error: IllegalStateException) {
+            if (error.message?.startsWith("export not found") == true) return
+            throw error
+        }
+        start.call()
+    }
 
     /**
      * Resolves and caches an exported function with signature `(i32, i32) -> i32`.

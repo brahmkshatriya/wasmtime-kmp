@@ -126,6 +126,16 @@ public fun createWasmtimeExtensionTransport(
         storage = services.effectiveStorage(),
         runtime = runtime,
     )
+    try {
+        instance.ensureExtensionStarted()
+    } catch (failure: Throwable) {
+        try {
+            router?.closeSync()
+        } finally {
+            instance.close()
+        }
+        throw failure
+    }
     val callGate = Mutex()
     return object : WasmtimeServiceAwareTransport {
         override val supportsPersistentResources: Boolean = true
@@ -235,23 +245,21 @@ public suspend fun WasmtimeInstance.callExtension(
     }
     require(maxResultBytes >= 0) { "maxResultBytes must be >= 0" }
 
+    ensureExtensionStarted()
+    val memory = memory("memory")
     val prepareArguments = functionI32(ExtensionProtocol.ARGUMENT_PREPARE)
-    val setArgumentByte = functionI32(ExtensionProtocol.ARGUMENT_BYTE)
+    val argumentWindow = functionI32(ExtensionProtocol.ARGUMENT_WINDOW)
+    val argumentCommit = functionI32(ExtensionProtocol.ARGUMENT_COMMIT)
     val start = functionI32(ExtensionProtocol.START)
     val poll = functionI32(ExtensionProtocol.POLL)
     val nextWakeMillis = functionI32(ExtensionProtocol.NEXT_WAKE_MILLIS)
     val cancel = functionI32(ExtensionProtocol.CANCEL)
     val resultLength = functionI32(ExtensionProtocol.RESULT_LENGTH)
-    val resultByte = functionI32(ExtensionProtocol.RESULT_BYTE)
+    val resultWindow = functionI32(ExtensionProtocol.RESULT_WINDOW)
     val errorLength = functionI32(ExtensionProtocol.ERROR_LENGTH)
-    val errorByte = functionI32(ExtensionProtocol.ERROR_BYTE)
+    val errorWindow = functionI32(ExtensionProtocol.ERROR_WINDOW)
 
-    check(prepareArguments(arguments.size, 0) == 0) { "extension rejected argument payload" }
-    arguments.forEachIndexed { index, byte ->
-        check(setArgumentByte(index, byte.toInt() and 0xff) == 0) {
-            "extension rejected argument byte $index"
-        }
-    }
+    writeExtensionArguments(memory, prepareArguments, argumentWindow, argumentCommit, arguments)
 
     var state = ExtensionProtocol.PENDING
     try {
@@ -273,21 +281,16 @@ public suspend fun WasmtimeInstance.callExtension(
         }
 
         return when (state) {
-            ExtensionProtocol.SUCCESS -> {
-                val length = resultLength(0, 0)
-                require(length in 0..maxResultBytes) {
-                    "invalid extension result length: $length"
-                }
-                ByteArray(length) { index -> resultByte(index, 0).toByte() }
-            }
+            ExtensionProtocol.SUCCESS ->
+                readExtensionBytes(memory, resultLength, resultWindow, maxResultBytes, "result")
 
             ExtensionProtocol.FAILURE -> {
-                val bytes = readExtensionBytes(errorLength, errorByte, maxResultBytes)
+                val bytes = readExtensionBytes(memory, errorLength, errorWindow, maxResultBytes, "error")
                 throw decodeExtensionFailure(bytes)
             }
 
             ExtensionProtocol.CANCELLED -> {
-                val bytes = readExtensionBytes(errorLength, errorByte, maxResultBytes)
+                val bytes = readExtensionBytes(memory, errorLength, errorWindow, maxResultBytes, "error")
                 val failure = decodeExtensionFailure(bytes)
                 throw CancellationException("extension call cancelled: ${failure.message}")
             }
@@ -324,21 +327,19 @@ public fun WasmtimeInstance.callExtensionSync(
     }
     require(maxResultBytes >= 0) { "maxResultBytes must be >= 0" }
 
+    ensureExtensionStarted()
+    val memory = memory("memory")
     val prepareArguments = functionI32(ExtensionProtocol.ARGUMENT_PREPARE)
-    val setArgumentByte = functionI32(ExtensionProtocol.ARGUMENT_BYTE)
+    val argumentWindow = functionI32(ExtensionProtocol.ARGUMENT_WINDOW)
+    val argumentCommit = functionI32(ExtensionProtocol.ARGUMENT_COMMIT)
     val start = functionI32(ExtensionProtocol.START)
     val cancel = functionI32(ExtensionProtocol.CANCEL)
     val resultLength = functionI32(ExtensionProtocol.RESULT_LENGTH)
-    val resultByte = functionI32(ExtensionProtocol.RESULT_BYTE)
+    val resultWindow = functionI32(ExtensionProtocol.RESULT_WINDOW)
     val errorLength = functionI32(ExtensionProtocol.ERROR_LENGTH)
-    val errorByte = functionI32(ExtensionProtocol.ERROR_BYTE)
+    val errorWindow = functionI32(ExtensionProtocol.ERROR_WINDOW)
 
-    check(prepareArguments(arguments.size, 0) == 0) { "extension rejected argument payload" }
-    arguments.forEachIndexed { index, byte ->
-        check(setArgumentByte(index, byte.toInt() and 0xff) == 0) {
-            "extension rejected argument byte $index"
-        }
-    }
+    writeExtensionArguments(memory, prepareArguments, argumentWindow, argumentCommit, arguments)
 
     val state = start(methodId, 0)
     if (state == ExtensionProtocol.PENDING) {
@@ -346,19 +347,16 @@ public fun WasmtimeInstance.callExtensionSync(
         error("non-suspending extension method $methodId attempted to suspend")
     }
     return when (state) {
-        ExtensionProtocol.SUCCESS -> {
-            val length = resultLength(0, 0)
-            require(length in 0..maxResultBytes) { "invalid extension result length: $length" }
-            ByteArray(length) { index -> resultByte(index, 0).toByte() }
-        }
+        ExtensionProtocol.SUCCESS ->
+            readExtensionBytes(memory, resultLength, resultWindow, maxResultBytes, "result")
 
         ExtensionProtocol.FAILURE -> {
-            val bytes = readExtensionBytes(errorLength, errorByte, maxResultBytes)
+            val bytes = readExtensionBytes(memory, errorLength, errorWindow, maxResultBytes, "error")
             throw decodeExtensionFailure(bytes)
         }
 
         ExtensionProtocol.CANCELLED -> {
-            val bytes = readExtensionBytes(errorLength, errorByte, maxResultBytes)
+            val bytes = readExtensionBytes(memory, errorLength, errorWindow, maxResultBytes, "error")
             val failure = decodeExtensionFailure(bytes)
             throw CancellationException("extension call cancelled: ${failure.message}")
         }
@@ -367,15 +365,46 @@ public fun WasmtimeInstance.callExtensionSync(
     }
 }
 
+private fun writeExtensionArguments(
+    memory: WasmtimeMemory,
+    prepareArguments: WasmtimeI32Function,
+    argumentWindow: WasmtimeI32Function,
+    argumentCommit: WasmtimeI32Function,
+    arguments: ByteArray,
+) {
+    check(prepareArguments(arguments.size, 0) == 0) { "extension rejected argument payload" }
+    if (arguments.isEmpty()) return
+    var offset = 0
+    while (offset < arguments.size) {
+        val chunk = minOf(ExtensionProtocol.BULK_WINDOW_BYTES, arguments.size - offset)
+        val ptr = argumentWindow(chunk, 0)
+        check(ptr >= 0) { "extension rejected argument window of $chunk bytes" }
+        memory.writeFrom(ptr, arguments, offset, chunk)
+        check(argumentCommit(offset, chunk) == 0) { "extension rejected argument commit at $offset ($chunk bytes)" }
+        offset += chunk
+    }
+}
+
 private fun readExtensionBytes(
+    memory: WasmtimeMemory,
     lengthFunction: WasmtimeI32Function,
-    byteFunction: WasmtimeI32Function,
+    windowFunction: WasmtimeI32Function,
     maxBytes: Int,
+    label: String,
 ): ByteArray {
     val length = lengthFunction(0, 0)
-    if (length <= 0) return ByteArray(0)
-    require(length <= maxBytes) { "invalid extension error length: $length" }
-    return ByteArray(length) { index -> byteFunction(index, 0).toByte() }
+    if (length == 0) return ByteArray(0)
+    require(length in 0..maxBytes) { "invalid extension $label length: $length" }
+    val output = ByteArray(length)
+    var offset = 0
+    while (offset < length) {
+        val chunk = minOf(ExtensionProtocol.BULK_WINDOW_BYTES, length - offset)
+        val ptr = windowFunction(offset, chunk)
+        check(ptr >= 0) { "extension rejected $label window at $offset ($chunk bytes)" }
+        memory.readInto(ptr, output, offset, chunk)
+        offset += chunk
+    }
+    return output
 }
 
 private fun decodeExtensionFailure(bytes: ByteArray): WasmtimeExtensionException {
@@ -400,16 +429,19 @@ private fun decodeExtensionFailure(bytes: ByteArray): WasmtimeExtensionException
 }
 
 private object ExtensionProtocol {
+    const val BULK_WINDOW_BYTES = 256 * 1024
+
     const val ARGUMENT_PREPARE = "__wasmtime_extension_argument_prepare"
-    const val ARGUMENT_BYTE = "__wasmtime_extension_argument_byte"
+    const val ARGUMENT_WINDOW = "__wasmtime_extension_argument_window"
+    const val ARGUMENT_COMMIT = "__wasmtime_extension_argument_commit"
     const val START = "__wasmtime_extension_start"
     const val POLL = "__wasmtime_extension_poll"
     const val NEXT_WAKE_MILLIS = "__wasmtime_extension_next_wake_millis"
     const val CANCEL = "__wasmtime_extension_cancel"
     const val RESULT_LENGTH = "__wasmtime_extension_result_length"
-    const val RESULT_BYTE = "__wasmtime_extension_result_byte"
+    const val RESULT_WINDOW = "__wasmtime_extension_result_window"
     const val ERROR_LENGTH = "__wasmtime_extension_error_length"
-    const val ERROR_BYTE = "__wasmtime_extension_error_byte"
+    const val ERROR_WINDOW = "__wasmtime_extension_error_window"
 
     const val PENDING = 0
     const val SUCCESS = 1

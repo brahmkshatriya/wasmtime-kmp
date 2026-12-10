@@ -183,9 +183,21 @@ private class JniWasmtimeMemory(
         NativeWasmtime.nativeMemoryRead(current, exportName, offset, length)
     }
 
+    override fun readInto(offset: Int, destination: ByteArray, destinationOffset: Int, length: Int) {
+        instance.withOpen { current ->
+            NativeWasmtime.nativeMemoryReadInto(current, exportName, offset, destination, destinationOffset, length)
+        }
+    }
+
     override fun write(offset: Int, bytes: ByteArray) {
         instance.withOpen { current ->
             NativeWasmtime.nativeMemoryWrite(current, exportName, offset, bytes)
+        }
+    }
+
+    override fun writeFrom(offset: Int, source: ByteArray, sourceOffset: Int, length: Int) {
+        instance.withOpen { current ->
+            NativeWasmtime.nativeMemoryWriteFrom(current, exportName, offset, source, sourceOffset, length)
         }
     }
 }

@@ -176,9 +176,35 @@ public class WasmtimeMemory internal constructor(
         return use { platform.read(offset, length) }
     }
 
+    public fun readInto(
+        offset: Int,
+        destination: ByteArray,
+        destinationOffset: Int = 0,
+        length: Int = destination.size - destinationOffset,
+    ) {
+        require(offset >= 0) { "offset must be >= 0" }
+        require(destinationOffset >= 0 && length >= 0 && destinationOffset <= destination.size - length) {
+            "destination range is out of bounds: offset=$destinationOffset, length=$length, size=${destination.size}"
+        }
+        use { platform.readInto(offset, destination, destinationOffset, length) }
+    }
+
     public fun write(offset: Int, bytes: ByteArray) {
         require(offset >= 0) { "offset must be >= 0" }
         use { platform.write(offset, bytes) }
+    }
+
+    public fun writeFrom(
+        offset: Int,
+        source: ByteArray,
+        sourceOffset: Int = 0,
+        length: Int = source.size - sourceOffset,
+    ) {
+        require(offset >= 0) { "offset must be >= 0" }
+        require(sourceOffset >= 0 && length >= 0 && sourceOffset <= source.size - length) {
+            "source range is out of bounds: offset=$sourceOffset, length=$length, size=${source.size}"
+        }
+        use { platform.writeFrom(offset, source, sourceOffset, length) }
     }
 
     public fun readUtf8(offset: Int, length: Int): String = read(offset, length).decodeToString()
@@ -207,5 +233,7 @@ internal interface PlatformWasmtimeFunction {
 internal interface PlatformWasmtimeMemory {
     fun size(): Int
     fun read(offset: Int, length: Int): ByteArray
+    fun readInto(offset: Int, destination: ByteArray, destinationOffset: Int, length: Int)
     fun write(offset: Int, bytes: ByteArray)
+    fun writeFrom(offset: Int, source: ByteArray, sourceOffset: Int, length: Int)
 }

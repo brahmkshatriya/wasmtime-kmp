@@ -9,7 +9,6 @@ import kotlinx.io.files.Path
 import kotlinx.io.files.SystemFileSystem
 import kotlin.wasm.ExperimentalWasmInterop
 import kotlin.wasm.WasmImport
-import kotlin.wasm.unsafe.Pointer
 import kotlin.wasm.unsafe.UnsafeWasmMemoryApi
 import kotlin.wasm.unsafe.withScopedMemoryAllocator
 
@@ -306,7 +305,7 @@ private inline fun copyBytesToHost(bytes: ByteArray, copy: (pointer: Int, length
     }
     withScopedMemoryAllocator { allocator ->
         val pointer = allocator.allocate(bytes.size)
-        bytes.forEachIndexed { index, value -> (pointer + index).storeByte(value) }
+        copyBytesToPointer(bytes, 0, pointer, bytes.size)
         check(copy(pointer.address.toInt(), bytes.size) == 0) { "Host rejected byte buffer" }
     }
 }
@@ -316,15 +315,7 @@ private inline fun copyBytesFromHost(length: Int, copy: (pointer: Int, length: I
     return withScopedMemoryAllocator { allocator ->
         val pointer = allocator.allocate(length)
         check(copy(pointer.address.toInt(), length) == 0) { "Host failed to copy byte buffer" }
-        ByteArray(length).also { output -> pointer.copyInto(output, length) }
-    }
-}
-
-private fun Pointer.copyInto(output: ByteArray, length: Int) {
-    var offset = 0
-    while (offset < length) {
-        output[offset] = (this + offset).loadByte()
-        offset++
+        ByteArray(length).also { output -> copyPointerToBytes(pointer, output, 0, length) }
     }
 }
 

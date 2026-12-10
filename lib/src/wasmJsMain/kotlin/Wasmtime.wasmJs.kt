@@ -376,8 +376,24 @@ private class WasmJsWasmtimeMemory(
     override fun read(offset: Int, length: Int): ByteArray =
         instance.memoryRead(exportName, offset, length)
 
+    override fun readInto(offset: Int, destination: ByteArray, destinationOffset: Int, length: Int) {
+        if (length == 0) return
+        val chunk = instance.memoryRead(exportName, offset, length)
+        chunk.copyInto(destination, destinationOffset)
+    }
+
     override fun write(offset: Int, bytes: ByteArray) =
         instance.memoryWrite(exportName, offset, bytes)
+
+    override fun writeFrom(offset: Int, source: ByteArray, sourceOffset: Int, length: Int) {
+        if (length == 0) return
+        val slice = if (sourceOffset == 0 && length == source.size) {
+            source
+        } else {
+            source.copyOfRange(sourceOffset, sourceOffset + length)
+        }
+        instance.memoryWrite(exportName, offset, slice)
+    }
 }
 
 private class WasmJsWasmtimeI32Function(
@@ -497,6 +513,7 @@ private external fun jsCompileModule(bytes: JsAny): JsAny
 private const val WASM_JS_HOST_SOURCE: String = """(module, runtimeModules, customImports, storagePath, guestPath, storageReadOnly, maxHostCallBytes, maxOutputBytes, maxWasiPollMillis, storageMaxBytes, storageMaxEntries, storageMaxFileBytes, invokeHost, executeHttp) => {
         const rt = {
             instance: null,
+            linkedInstances: [],
             reqMeta: null,
             reqBody: null,
             resMeta: null,
@@ -1077,6 +1094,7 @@ private const val WASM_JS_HOST_SOURCE: String = """(module, runtimeModules, cust
         for (const linked of runtimeModules) {
             const linkedModule = new WebAssembly.Module(linked.bytes);
             const linkedInstance = new WebAssembly.Instance(linkedModule, imports);
+            rt.linkedInstances.push(linkedInstance);
             imports[linked.name] = linkedInstance.exports;
             if (linked.name === '<kotlin>') {
                 rt.memory = linkedInstance.exports.memory;
@@ -1112,7 +1130,17 @@ private external fun jsInstantiateModule(
     executeHttp: (JsAny, JsAny) -> Promise<JsAny>,
 ): JsAny
 
-@JsFun("(runtime, name) => { const value = runtime.instance.exports[name]; return typeof value === 'function' ? value : null; }")
+@JsFun("""(runtime, name) => {
+    const direct = runtime.instance.exports[name];
+    if (typeof direct === 'function') return direct;
+    if (name.startsWith('__wasmtime_extension_') && Array.isArray(runtime.linkedInstances)) {
+        for (let i = runtime.linkedInstances.length - 1; i >= 0; i--) {
+            const candidate = runtime.linkedInstances[i].exports[name];
+            if (typeof candidate === 'function') return candidate;
+        }
+    }
+    return null;
+}""")
 private external fun jsGetExportedFunction(runtime: JsAny, name: String): JsAny?
 
 @JsFun("(fn, first, second) => fn(first, second) | 0")
@@ -1170,14 +1198,14 @@ private external fun jsCallGeneric(
 ): String
 
 @JsFun("""(runtime, name) => {
-    const memory = runtime.instance.exports[name];
+    const memory = runtime.instance.exports[name] || (name === 'memory' ? runtime.memory : null);
     if (!(memory instanceof WebAssembly.Memory)) throw new Error('memory export not found: ' + name);
     return memory.buffer.byteLength;
 }""")
 private external fun jsExportMemorySize(runtime: JsAny, name: String): Int
 
 @JsFun("""(runtime, name, offset, length) => {
-    const memory = runtime.instance.exports[name];
+    const memory = runtime.instance.exports[name] || (name === 'memory' ? runtime.memory : null);
     if (!(memory instanceof WebAssembly.Memory)) throw new Error('memory export not found: ' + name);
     if (offset < 0 || length < 0 || offset + length > memory.buffer.byteLength) {
         throw new Error('memory range is out of bounds');
@@ -1192,7 +1220,7 @@ private external fun jsExportMemoryRead(
 ): JsAny
 
 @JsFun("""(runtime, name, offset, bytes) => {
-    const memory = runtime.instance.exports[name];
+    const memory = runtime.instance.exports[name] || (name === 'memory' ? runtime.memory : null);
     if (!(memory instanceof WebAssembly.Memory)) throw new Error('memory export not found: ' + name);
     if (offset < 0 || offset + bytes.length > memory.buffer.byteLength) {
         throw new Error('memory range is out of bounds');
@@ -1399,15 +1427,32 @@ const invokeAsync = async (fn, first, second) => {
     }
     return fn(first, second) | 0;
 };
-const messageBytes = (exports, lengthName, byteName, maxBytes) => {
-    const lengthFn = exports[lengthName];
-    const byteFn = exports[byteName];
-    if (typeof lengthFn !== 'function' || typeof byteFn !== 'function') throw new Error('required extension export is missing');
+const BULK_WINDOW_BYTES = 256 * 1024;
+const resolveExtensionExport = (runtime, name) => {
+    const direct = runtime.instance.exports[name];
+    if (typeof direct === 'function') return direct;
+    if (name.startsWith('__wasmtime_extension_') && Array.isArray(runtime.linkedInstances)) {
+        for (let i = runtime.linkedInstances.length - 1; i >= 0; i--) {
+            const candidate = runtime.linkedInstances[i].exports[name];
+            if (typeof candidate === 'function') return candidate;
+        }
+    }
+    return undefined;
+};
+const messageBytes = (runtime, lengthName, windowName, maxBytes) => {
+    const lengthFn = resolveExtensionExport(runtime, lengthName);
+    const windowFn = resolveExtensionExport(runtime, windowName);
+    if (typeof lengthFn !== 'function' || typeof windowFn !== 'function') throw new Error('required extension export is missing');
     const length = lengthFn(0, 0) | 0;
-    if (length <= 0) return new Uint8Array(0);
-    if (length > maxBytes) throw new Error('extension result/error exceeds configured size limit');
+    if (length === 0) return new Uint8Array(0);
+    if (length < 0 || length > maxBytes) throw new Error('extension result/error exceeds configured size limit');
     const bytes = new Uint8Array(length);
-    for (let i = 0; i < length; i++) bytes[i] = byteFn(i, 0) & 255;
+    for (let offset = 0; offset < length; offset += BULK_WINDOW_BYTES) {
+        const chunk = Math.min(BULK_WINDOW_BYTES, length - offset);
+        const ptr = windowFn(offset, chunk) | 0;
+        if (ptr < 0) throw new Error('extension rejected result window');
+        bytes.set(new Uint8Array(runtime.memory.buffer, ptr, chunk), offset);
+    }
     return bytes;
 };
 const decodeFailure = (bytes) => {
@@ -1473,7 +1518,15 @@ const initialize = async (msg) => {
         executeHttp,
     );
     checkMemory(runtime, msg.maxMemoryBytes);
-    runtimeState = { runtime, exports: runtime.instance.exports };
+    if (typeof runtime.instance.exports._start === 'function') {
+        if (typeof WebAssembly.promising === 'function') {
+            await WebAssembly.promising(runtime.instance.exports._start)();
+        } else {
+            runtime.instance.exports._start();
+        }
+        checkMemory(runtime, msg.maxMemoryBytes);
+    }
+    runtimeState = { runtime };
     config = {
         storagePath: msg.storagePath,
         storageReadOnly: msg.storageReadOnly,
@@ -1493,23 +1546,27 @@ const executeInvocation = async (msg) => {
     }
 
     const runtime = runtimeState.runtime;
-    const ex = runtimeState.exports;
-    const prepareArguments = ex['__wasmtime_extension_argument_prepare'];
-    const setArgumentByte = ex['__wasmtime_extension_argument_byte'];
-    const start = ex['__wasmtime_extension_start'];
-    const poll = ex['__wasmtime_extension_poll'];
-    const nextWake = ex['__wasmtime_extension_next_wake_millis'];
-    const cancel = ex['__wasmtime_extension_cancel'];
+    const prepareArguments = resolveExtensionExport(runtime, '__wasmtime_extension_argument_prepare');
+    const argumentWindow = resolveExtensionExport(runtime, '__wasmtime_extension_argument_window');
+    const argumentCommit = resolveExtensionExport(runtime, '__wasmtime_extension_argument_commit');
+    const start = resolveExtensionExport(runtime, '__wasmtime_extension_start');
+    const poll = resolveExtensionExport(runtime, '__wasmtime_extension_poll');
+    const nextWake = resolveExtensionExport(runtime, '__wasmtime_extension_next_wake_millis');
+    const cancel = resolveExtensionExport(runtime, '__wasmtime_extension_cancel');
 
     if (msg.maxArgumentBytes > 0 && msg.arguments.length > msg.maxArgumentBytes) {
         throw new Error('extension argument payload exceeds configured size limit');
     }
-    if (typeof prepareArguments !== 'function' || typeof setArgumentByte !== 'function') {
+    if (typeof prepareArguments !== 'function' || typeof argumentWindow !== 'function' || typeof argumentCommit !== 'function') {
         throw new Error('required extension argument exports are missing');
     }
     if ((prepareArguments(msg.arguments.length, 0) | 0) !== 0) throw new Error('extension rejected argument payload');
-    for (let i = 0; i < msg.arguments.length; i++) {
-        if ((setArgumentByte(i, msg.arguments[i]) | 0) !== 0) throw new Error('extension rejected argument byte ' + i);
+    for (let offset = 0; offset < msg.arguments.length; offset += BULK_WINDOW_BYTES) {
+        const chunk = Math.min(BULK_WINDOW_BYTES, msg.arguments.length - offset);
+        const ptr = argumentWindow(chunk, 0) | 0;
+        if (ptr < 0) throw new Error('extension rejected argument window');
+        new Uint8Array(runtime.memory.buffer, ptr, chunk).set(msg.arguments.subarray(offset, offset + chunk));
+        if ((argumentCommit(offset, chunk) | 0) !== 0) throw new Error('extension rejected argument commit');
     }
 
     activeCallId = msg.callId;
@@ -1544,13 +1601,13 @@ const executeInvocation = async (msg) => {
     }
 
     if (state === SUCCESS) {
-        const bytes = messageBytes(ex, '__wasmtime_extension_result_length', '__wasmtime_extension_result_byte', msg.maxResultBytes);
+        const bytes = messageBytes(runtime, '__wasmtime_extension_result_length', '__wasmtime_extension_result_window', msg.maxResultBytes);
         self.postMessage({ type: 'result', callId: msg.callId, bytes }, [bytes.buffer]);
     } else if (state === FAILURE) {
-        const bytes = messageBytes(ex, '__wasmtime_extension_error_length', '__wasmtime_extension_error_byte', msg.maxResultBytes);
+        const bytes = messageBytes(runtime, '__wasmtime_extension_error_length', '__wasmtime_extension_error_window', msg.maxResultBytes);
         self.postMessage({ type: 'failure', callId: msg.callId, failure: decodeFailure(bytes) });
     } else if (state === CANCELLED) {
-        const bytes = messageBytes(ex, '__wasmtime_extension_error_length', '__wasmtime_extension_error_byte', msg.maxResultBytes);
+        const bytes = messageBytes(runtime, '__wasmtime_extension_error_length', '__wasmtime_extension_error_window', msg.maxResultBytes);
         self.postMessage({ type: 'cancelled', callId: msg.callId, failure: decodeFailure(bytes) });
     } else {
         throw new Error('invalid extension call state: ' + state);
@@ -1591,7 +1648,7 @@ self.onmessage = (event) => {
     if (msg.type === 'cancel') {
         cancelledCalls.add(msg.callId);
         if (activeCallId === msg.callId && runtimeState !== null) {
-            const cancel = runtimeState.exports['__wasmtime_extension_cancel'];
+            const cancel = resolveExtensionExport(runtimeState.runtime, '__wasmtime_extension_cancel');
             if (typeof cancel === 'function') cancel(0, 0);
         }
         return;

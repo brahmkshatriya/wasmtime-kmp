@@ -1,3 +1,8 @@
+@file:OptIn(
+    ExperimentalWasmInterop::class,
+    UnsafeWasmMemoryApi::class,
+)
+
 package dev.brahmkshatriya.wasmtime.extension
 
 import kotlinx.coroutines.CancellableContinuation
@@ -12,6 +17,73 @@ import kotlinx.coroutines.Runnable
 import kotlin.coroutines.Continuation
 import kotlin.coroutines.CoroutineContext
 import kotlin.coroutines.startCoroutine
+import kotlin.wasm.ExperimentalWasmInterop
+import kotlin.wasm.WasmExport
+import kotlin.wasm.unsafe.Pointer
+import kotlin.wasm.unsafe.UnsafeWasmMemoryApi
+import kotlin.wasm.unsafe.withScopedMemoryAllocator
+
+private var registeredExtensionCall: WasmtimeExtensionCall? = null
+
+/**
+ * Registers the active [WasmtimeExtensionCall] dispatched by this Wasm instance's shared
+ * `__wasmtime_extension_*` ABI exports.
+ *
+ * Host runtimes bundle `guest-runtime` once per instance; thin extension modules register their
+ * call dispatcher from `main()` instead of duplicating the 11 `@WasmExport` entry points.
+ */
+public fun registerWasmtimeExtensionCall(call: WasmtimeExtensionCall) {
+    registeredExtensionCall = call
+}
+
+private fun activeExtensionCall(): WasmtimeExtensionCall =
+    registeredExtensionCall ?: error(
+        "No WasmtimeExtensionCall registered in guest-runtime; call registerWasmtimeExtensionCall(...) from main()"
+    )
+
+@WasmExport("__wasmtime_extension_argument_prepare")
+internal fun wasmtimeRuntimeExtensionArgumentPrepare(length: Int, unused: Int): Int =
+    activeExtensionCall().prepareArguments(length)
+
+@WasmExport("__wasmtime_extension_argument_window")
+internal fun wasmtimeRuntimeExtensionArgumentWindow(chunkLength: Int, unused: Int): Int =
+    activeExtensionCall().prepareArgumentWindow(chunkLength)
+
+@WasmExport("__wasmtime_extension_argument_commit")
+internal fun wasmtimeRuntimeExtensionArgumentCommit(offset: Int, chunkLength: Int): Int =
+    activeExtensionCall().commitArgumentWindow(offset, chunkLength)
+
+@WasmExport("__wasmtime_extension_start")
+internal fun wasmtimeRuntimeExtensionStart(methodId: Int, unused: Int): Int =
+    activeExtensionCall().start(methodId)
+
+@WasmExport("__wasmtime_extension_poll")
+internal fun wasmtimeRuntimeExtensionPoll(elapsedMillis: Int, unused: Int): Int =
+    activeExtensionCall().poll(elapsedMillis)
+
+@WasmExport("__wasmtime_extension_next_wake_millis")
+internal fun wasmtimeRuntimeExtensionNextWakeMillis(unused1: Int, unused2: Int): Int =
+    activeExtensionCall().nextWakeMillis()
+
+@WasmExport("__wasmtime_extension_cancel")
+internal fun wasmtimeRuntimeExtensionCancel(unused1: Int, unused2: Int): Int =
+    activeExtensionCall().cancel()
+
+@WasmExport("__wasmtime_extension_result_length")
+internal fun wasmtimeRuntimeExtensionResultLength(unused1: Int, unused2: Int): Int =
+    activeExtensionCall().resultLength()
+
+@WasmExport("__wasmtime_extension_result_window")
+internal fun wasmtimeRuntimeExtensionResultWindow(offset: Int, chunkLength: Int): Int =
+    activeExtensionCall().resultWindow(offset, chunkLength)
+
+@WasmExport("__wasmtime_extension_error_length")
+internal fun wasmtimeRuntimeExtensionErrorLength(unused1: Int, unused2: Int): Int =
+    activeExtensionCall().errorLength()
+
+@WasmExport("__wasmtime_extension_error_window")
+internal fun wasmtimeRuntimeExtensionErrorWindow(offset: Int, chunkLength: Int): Int =
+    activeExtensionCall().errorWindow(offset, chunkLength)
 
 /** Guest-side coroutine state machine used by generated Wasmtime extension adapters. */
 public class WasmtimeExtensionCall(
@@ -22,6 +94,8 @@ public class WasmtimeExtensionCall(
     private var state: Int = IDLE
     private var operation: CompletableJob? = null
     private var argumentBytes: ByteArray = ByteArray(0)
+    private var argumentWindowPtr: Int = 0
+    private var argumentWindowCapacity: Int = 0
     private var pendingResult: ByteArray = ByteArray(0)
     private var resultBytes: ByteArray = ByteArray(0)
     private var errorBytes: ByteArray = ByteArray(0)
@@ -30,13 +104,40 @@ public class WasmtimeExtensionCall(
     public fun prepareArguments(length: Int): Int {
         if (state == PENDING || length < 0) return -1
         argumentBytes = ByteArray(length)
+        argumentWindowPtr = 0
+        argumentWindowCapacity = 0
         return 0
     }
 
-    /** Writes one unsigned byte into the argument payload prepared by [prepareArguments]. */
-    public fun setArgumentByte(index: Int, value: Int): Int {
-        if (state == PENDING || index !in argumentBytes.indices || value !in 0..255) return -1
-        argumentBytes[index] = value.toByte()
+    /**
+     * Reserves a linear-memory transfer window of [chunkLength] bytes for bulk argument copying
+     * from the host, returning the linear-memory byte address or `-1` on failure.
+     */
+    public fun prepareArgumentWindow(chunkLength: Int): Int {
+        if (state == PENDING || chunkLength < 0 || chunkLength > argumentBytes.size) return -1
+        if (chunkLength == 0) {
+            argumentWindowPtr = 0
+            argumentWindowCapacity = 0
+            return 0
+        }
+        val ptr = withScopedMemoryAllocator { allocator ->
+            allocator.allocate(chunkLength).address.toInt()
+        }
+        argumentWindowPtr = ptr
+        argumentWindowCapacity = chunkLength
+        return ptr
+    }
+
+    /**
+     * Commits [chunkLength] bytes written by the host into the window returned by
+     * [prepareArgumentWindow] into [argumentBytes] starting at [offset].
+     */
+    public fun commitArgumentWindow(offset: Int, chunkLength: Int): Int {
+        if (state == PENDING || offset < 0 || chunkLength < 0) return -1
+        if (chunkLength > argumentWindowCapacity || offset > argumentBytes.size - chunkLength) return -1
+        if (chunkLength > 0) {
+            copyPointerToBytes(Pointer(argumentWindowPtr.toUInt()), argumentBytes, offset, chunkLength)
+        }
         return 0
     }
 
@@ -128,9 +229,32 @@ public class WasmtimeExtensionCall(
     }
 
     public fun resultLength(): Int = if (state == SUCCESS) resultBytes.size else -1
-    public fun resultByte(index: Int): Int = resultBytes[index].toInt() and 0xff
+
+    /** Copies `[offset, offset + chunkLength)` of [resultBytes] into linear memory and returns its pointer. */
+    public fun resultWindow(offset: Int, chunkLength: Int): Int {
+        if (state != SUCCESS || offset < 0 || chunkLength < 0 || offset > resultBytes.size - chunkLength) return -1
+        if (chunkLength == 0) return 0
+        return withScopedMemoryAllocator { allocator ->
+            val ptr = allocator.allocate(chunkLength)
+            copyBytesToPointer(resultBytes, offset, ptr, chunkLength)
+            ptr.address.toInt()
+        }
+    }
+
     public fun errorLength(): Int = if (state == FAILURE || state == CANCELLED) errorBytes.size else 0
-    public fun errorByte(index: Int): Int = errorBytes[index].toInt() and 0xff
+
+    /** Copies `[offset, offset + chunkLength)` of [errorBytes] into linear memory and returns its pointer. */
+    public fun errorWindow(offset: Int, chunkLength: Int): Int {
+        if ((state != FAILURE && state != CANCELLED) || offset < 0 || chunkLength < 0 || offset > errorBytes.size - chunkLength) {
+            return -1
+        }
+        if (chunkLength == 0) return 0
+        return withScopedMemoryAllocator { allocator ->
+            val ptr = allocator.allocate(chunkLength)
+            copyBytesToPointer(errorBytes, offset, ptr, chunkLength)
+            ptr.address.toInt()
+        }
+    }
 
     @OptIn(InternalCoroutinesApi::class)
     private class ExtensionDispatcher : CoroutineDispatcher(), Delay {
@@ -242,4 +366,50 @@ private fun encodeFailurePayload(type: String, message: String, stack: String): 
         offset += size
     }
     return output
+}
+
+@OptIn(UnsafeWasmMemoryApi::class)
+internal fun copyBytesToPointer(source: ByteArray, sourceOffset: Int, target: Pointer, length: Int) {
+    var copied = 0
+    val wordLimit = length and 7.inv()
+    while (copied < wordLimit) {
+        val i = sourceOffset + copied
+        val word = (source[i].toLong() and 0xffL) or
+            ((source[i + 1].toLong() and 0xffL) shl 8) or
+            ((source[i + 2].toLong() and 0xffL) shl 16) or
+            ((source[i + 3].toLong() and 0xffL) shl 24) or
+            ((source[i + 4].toLong() and 0xffL) shl 32) or
+            ((source[i + 5].toLong() and 0xffL) shl 40) or
+            ((source[i + 6].toLong() and 0xffL) shl 48) or
+            ((source[i + 7].toLong() and 0xffL) shl 56)
+        (target + copied).storeLong(word)
+        copied += 8
+    }
+    while (copied < length) {
+        (target + copied).storeByte(source[sourceOffset + copied])
+        copied++
+    }
+}
+
+@OptIn(UnsafeWasmMemoryApi::class)
+internal fun copyPointerToBytes(source: Pointer, target: ByteArray, targetOffset: Int, length: Int) {
+    var copied = 0
+    val wordLimit = length and 7.inv()
+    while (copied < wordLimit) {
+        val word = (source + copied).loadLong()
+        val i = targetOffset + copied
+        target[i] = word.toByte()
+        target[i + 1] = (word ushr 8).toByte()
+        target[i + 2] = (word ushr 16).toByte()
+        target[i + 3] = (word ushr 24).toByte()
+        target[i + 4] = (word ushr 32).toByte()
+        target[i + 5] = (word ushr 40).toByte()
+        target[i + 6] = (word ushr 48).toByte()
+        target[i + 7] = (word ushr 56).toByte()
+        copied += 8
+    }
+    while (copied < length) {
+        target[targetOffset + copied] = (source + copied).loadByte()
+        copied++
+    }
 }

@@ -271,6 +271,16 @@ private data class TypePrunerRegistration(
     val output: Provider<RegularFile>,
 )
 
+private fun computeBundledPrunerRevision(): String {
+    val digest = java.security.MessageDigest.getInstance("SHA-256")
+    for (resource in listOf("/wasm-type-pruner/main.rs", "/wasm-type-pruner/Cargo.lock")) {
+        WasmtimeExtensionPlugin::class.java.getResourceAsStream(resource)?.use { input ->
+            digest.update(input.readBytes())
+        }
+    }
+    return digest.digest().joinToString("") { "%02x".format(it) }
+}
+
 private fun Project.registerTypePruner(): TypePrunerRegistration {
     val root = rootProject
     val taskName = "buildWasmtimeTypePruner"
@@ -280,6 +290,7 @@ private fun Project.registerTypePruner(): TypePrunerRegistration {
     val task = if (existing != null) {
         root.tasks.named(taskName)
     } else {
+        val revision = computeBundledPrunerRevision()
         root.tasks.register<BuildWasmTypePrunerTask>(taskName) {
             group = "wasmtime"
             description = "Builds the shared GC type-pruning helper used for Wasmtime Wasm artifacts."
@@ -288,6 +299,7 @@ private fun Project.registerTypePruner(): TypePrunerRegistration {
                 root.providers.gradleProperty("wasmtimeTypePruner")
                     .orElse(root.providers.environmentVariable("WASMTIME_TYPE_PRUNER"))
             )
+            prunerRevision.convention(revision)
             rootProjectDirectory.convention(root.layout.projectDirectory)
             outputExecutable.convention(output)
         }

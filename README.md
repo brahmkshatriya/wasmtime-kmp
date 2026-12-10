@@ -64,7 +64,7 @@ data class Item(val id: String, val title: String)
 
 Generated contracts support synchronous and `suspend` functions, `val`/`var` properties, inherited non-generic interfaces, nullable values, and concrete serializable generic types such as `List<Item>` or `Map<String, Item>`.
 
-Contract values are encoded with CBOR. Open type parameters such as `fun <T> value(): T` and generic superinterfaces are not generated.
+Contract payloads transfer over bulk linear-memory windows (`readInto`/`writeFrom`); `ByteArray`, `Int`, `Long`, and `Boolean` pass as raw binary without CBOR wrapping, and all other serializable types are encoded with CBOR. Open type parameters such as `fun <T> value(): T` and generic superinterfaces are not generated.
 
 ### 2. Implement the extension
 
@@ -108,7 +108,7 @@ Build a standalone bundle with:
 ./gradlew :plugin:exportWasmtimeExtension
 ```
 
-The bundle is written under `build/wasmtime/extension/` and contains `extension.wasm` plus its manifest.
+The bundle is written under `build/wasmtime/extension/` and contains `extension.wasm` plus its manifest. Exported leaf extensions share the `__wasmtime_extension_*` ABI entry points from the host-bundled `guest-runtime` module (invoking `_start` once on load) and automatically strip unused open-world linkage exports, unreachable functions/globals/imports, and dead Wasm-GC type groups.
 
 ### 3. Configure the host
 

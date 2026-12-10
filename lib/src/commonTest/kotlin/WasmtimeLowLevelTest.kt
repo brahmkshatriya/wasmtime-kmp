@@ -49,6 +49,12 @@ class WasmtimeLowLevelTest {
             assertEquals(5, memory.writeUtf8(pointer, "hello"))
             assertEquals("hello", memory.readUtf8(pointer, 5))
 
+            val sliceSource = byteArrayOf(99, 10, 20, 30, 40, 88)
+            memory.writeFrom(pointer + 32, sliceSource, sourceOffset = 1, length = 4)
+            val sliceDest = ByteArray(6) { -1 }
+            memory.readInto(pointer + 32, sliceDest, destinationOffset = 1, length = 4)
+            assertContentEquals(byteArrayOf(-1, 10, 20, 30, 40, -1), sliceDest)
+
             val sum = instance.call(
                 exportName = "sum_bytes",
                 type = WasmtimeFunctionType(

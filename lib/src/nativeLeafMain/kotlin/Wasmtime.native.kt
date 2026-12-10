@@ -319,8 +319,14 @@ private class NativeWasmtimeMemory(
     override fun read(offset: Int, length: Int): ByteArray {
         if (length == 0) return ByteArray(0)
         val bytes = ByteArray(length)
+        readInto(offset, bytes, 0, length)
+        return bytes
+    }
+
+    override fun readInto(offset: Int, destination: ByteArray, destinationOffset: Int, length: Int) {
+        if (length == 0) return
         instance.withOpen { current ->
-            bytes.usePinned { pinned ->
+            destination.usePinned { pinned ->
                 memScoped {
                     val error = alloc<CPointerVar<ByteVar>>()
                     error.value = null
@@ -328,7 +334,7 @@ private class NativeWasmtimeMemory(
                         current,
                         exportName.cstr.getPointer(this),
                         offset.convert(),
-                        pinned.addressOf(0).reinterpret(),
+                        pinned.addressOf(destinationOffset).reinterpret(),
                         length.convert(),
                         error.ptr,
                     )
@@ -336,13 +342,16 @@ private class NativeWasmtimeMemory(
                 }
             }
         }
-        return bytes
     }
 
     override fun write(offset: Int, bytes: ByteArray) {
-        if (bytes.isEmpty()) return
+        writeFrom(offset, bytes, 0, bytes.size)
+    }
+
+    override fun writeFrom(offset: Int, source: ByteArray, sourceOffset: Int, length: Int) {
+        if (length == 0) return
         instance.withOpen { current ->
-            bytes.usePinned { pinned ->
+            source.usePinned { pinned ->
                 memScoped {
                     val error = alloc<CPointerVar<ByteVar>>()
                     error.value = null
@@ -350,8 +359,8 @@ private class NativeWasmtimeMemory(
                         current,
                         exportName.cstr.getPointer(this),
                         offset.convert(),
-                        pinned.addressOf(0).reinterpret(),
-                        bytes.size.convert(),
+                        pinned.addressOf(sourceOffset).reinterpret(),
+                        length.convert(),
                         error.ptr,
                     )
                     if (ok == 0) throwWasmtimeError(error.value)

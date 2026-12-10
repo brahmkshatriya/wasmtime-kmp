@@ -173,7 +173,23 @@ internal object NativeWasmtime {
     external fun nativeGenericFunctionClose(functionHandle: Long)
     external fun nativeMemorySize(handle: Long, exportName: String): Int
     external fun nativeMemoryRead(handle: Long, exportName: String, offset: Int, length: Int): ByteArray
+    external fun nativeMemoryReadInto(
+        handle: Long,
+        exportName: String,
+        offset: Int,
+        destination: ByteArray,
+        destinationOffset: Int,
+        length: Int,
+    )
     external fun nativeMemoryWrite(handle: Long, exportName: String, offset: Int, bytes: ByteArray)
+    external fun nativeMemoryWriteFrom(
+        handle: Long,
+        exportName: String,
+        offset: Int,
+        source: ByteArray,
+        sourceOffset: Int,
+        length: Int,
+    )
     external fun nativeCallerMemorySize(callerHandle: Long, exportName: String): Int
     external fun nativeCallerMemoryRead(callerHandle: Long, exportName: String, offset: Int, length: Int): ByteArray
     external fun nativeCallerMemoryWrite(callerHandle: Long, exportName: String, offset: Int, bytes: ByteArray)

@@ -102,6 +102,9 @@ abstract class BuildWasmTypePrunerTask : DefaultTask() {
     @get:Optional
     abstract val prebuiltExecutable: Property<String>
 
+    @get:Input
+    abstract val prunerRevision: Property<String>
+
     @get:Internal
     abstract val rootProjectDirectory: DirectoryProperty
 
@@ -285,7 +288,12 @@ abstract class ExportWasmtimeExtensionTask @Inject constructor(
         if (!linked.isFile) throw GradleException("Kotlin compiler did not emit $linked")
         val stripped = File(temporaryDir, "stripped.wasm")
         stripWasmMetadata(linked, stripped)
-        runTypePruner(typePruner.get().asFile, stripped, outputWasm.get().asFile, listOf("--import-exception-tag"))
+        runTypePruner(
+            typePruner.get().asFile,
+            stripped,
+            outputWasm.get().asFile,
+            listOf("--import-exception-tag", "--strip-leaf-exports"),
+        )
 
         val manifest = outputManifest.get().asFile
         manifest.parentFile.mkdirs()

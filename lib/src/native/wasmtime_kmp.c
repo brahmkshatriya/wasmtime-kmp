@@ -73,6 +73,9 @@ struct wasmtime_kmp_instance {
     wasmtime_store_t *store;
     wasmtime_linker_t *linker;
     wasmtime_instance_t instance;
+    wasmtime_instance_t *linked_instances;
+    size_t linked_instance_count;
+    size_t linked_instance_capacity;
     wasmtime_kmp_module_t *module_owner;
     uint64_t max_execution_millis;
     wasmtime_kmp_http_handler_t http_handler;
@@ -1665,6 +1668,10 @@ static int instantiate_linked_module(
         set_error(error_out, error_message(error));
         return 0;
     }
+    if (instance->linked_instances != NULL
+        && instance->linked_instance_count < instance->linked_instance_capacity) {
+        instance->linked_instances[instance->linked_instance_count++] = runtime_instance;
+    }
     return 1;
 }
 
@@ -1851,6 +1858,13 @@ wasmtime_kmp_instance_t *wasmtime_kmp_instantiate_with_runtime_and_imports(
      */
     if (runtime_module_count > 0) {
         wasmtime_linker_allow_shadowing(out->linker, true);
+        out->linked_instances = calloc(runtime_module_count, sizeof(wasmtime_instance_t));
+        if (out->linked_instances == NULL) {
+            set_error(error_out, copy_cstr("out of memory"));
+            wasmtime_kmp_close(out);
+            return NULL;
+        }
+        out->linked_instance_capacity = runtime_module_count;
     }
 
     for (size_t index = 0; index < runtime_module_count; index++) {
@@ -2119,13 +2133,29 @@ wasmtime_kmp_func_i32_2_t *wasmtime_kmp_resolve_i32_2(
 
     wasmtime_context_t *context = wasmtime_store_context(instance->store);
     wasmtime_extern_t item;
-    if (!wasmtime_instance_export_get(
-            context,
-            &instance->instance,
-            export_name,
-            strlen(export_name),
-            &item
-        )) {
+    size_t export_name_len = strlen(export_name);
+    int found = wasmtime_instance_export_get(
+        context,
+        &instance->instance,
+        export_name,
+        export_name_len,
+        &item
+    );
+    if (!found && strncmp(export_name, "__wasmtime_extension_", 21) == 0) {
+        for (size_t i = instance->linked_instance_count; i > 0; i--) {
+            if (wasmtime_instance_export_get(
+                    context,
+                    &instance->linked_instances[i - 1],
+                    export_name,
+                    export_name_len,
+                    &item
+                )) {
+                found = 1;
+                break;
+            }
+        }
+    }
+    if (!found) {
         wasmtime_kmp_instance_leave(instance);
         set_error(error_out, copy_cstr("export not found"));
         return NULL;
@@ -2604,15 +2634,37 @@ int wasmtime_kmp_func_call(
     reset_execution_deadline(instance);
     wasmtime_context_t *context = wasmtime_store_context(instance->store);
     wasm_trap_t *trap = NULL;
-    wasmtime_error_t *error = wasmtime_func_call(
-        context,
-        &function->function,
-        wasm_arguments,
-        argument_count,
-        wasm_results,
-        result_count,
-        &trap
-    );
+    wasmtime_error_t *error = NULL;
+    if (instance->has_async_http) {
+        wasmtime_call_future_t *future = wasmtime_func_call_async(
+            context,
+            &function->function,
+            wasm_arguments,
+            argument_count,
+            wasm_results,
+            result_count,
+            &trap,
+            &error
+        );
+        if (future == NULL) {
+            error = wasmtime_error_new("failed to create async Wasmtime function call future");
+        } else {
+            while (!wasmtime_call_future_poll(future)) {
+                sched_yield();
+            }
+            wasmtime_call_future_delete(future);
+        }
+    } else {
+        error = wasmtime_func_call(
+            context,
+            &function->function,
+            wasm_arguments,
+            argument_count,
+            wasm_results,
+            result_count,
+            &trap
+        );
+    }
 
     int ok = 1;
     if (error != NULL) {
@@ -2671,8 +2723,12 @@ static int instance_export_memory(
     if (!wasmtime_instance_export_get(
             context, &instance->instance, export_name, strlen(export_name), &item
         )) {
-        set_error(error_out, copy_cstr("memory export not found"));
-        return 0;
+        if (strcmp(export_name, "memory") != 0
+            || instance->linker == NULL
+            || !wasmtime_linker_get(instance->linker, context, "<kotlin>", 8, "memory", 6, &item)) {
+            set_error(error_out, copy_cstr("memory export not found"));
+            return 0;
+        }
     }
     if (item.kind != WASMTIME_EXTERN_MEMORY) {
         wasmtime_extern_delete(&item);
@@ -2874,6 +2930,10 @@ static void wasmtime_kmp_instance_destroy(wasmtime_kmp_instance_t *instance) {
         instance->http_handler.user_data = NULL;
     }
     if (instance->linker != NULL) wasmtime_linker_delete(instance->linker);
+    free(instance->linked_instances);
+    instance->linked_instances = NULL;
+    instance->linked_instance_count = 0;
+    instance->linked_instance_capacity = 0;
     if (instance->host_function_envs != NULL) {
         for (size_t index = 0; index < instance->host_function_env_count; index++) {
             host_function_env_delete(instance->host_function_envs[index]);
@@ -4648,6 +4708,102 @@ Java_dev_brahmkshatriya_wasmtime_internal_NativeWasmtime_nativeMemoryWrite(
         &error
     );
     if (bytes != NULL) (*env)->ReleaseByteArrayElements(env, source, bytes, JNI_ABORT);
+    (*env)->ReleaseStringUTFChars(env, export_name, name);
+    if (!ok) {
+        throw_illegal_state(env, error);
+        wasmtime_kmp_string_free(error);
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_dev_brahmkshatriya_wasmtime_internal_NativeWasmtime_nativeMemoryReadInto(
+    JNIEnv *env,
+    jclass clazz,
+    jlong instance_handle,
+    jstring export_name,
+    jint offset,
+    jbyteArray destination,
+    jint destination_offset,
+    jint length
+) {
+    (void) clazz;
+    if (offset < 0 || destination_offset < 0 || length < 0) {
+        throw_illegal_state(env, "memory offset/length must be non-negative");
+        return;
+    }
+    jsize dst_len = (*env)->GetArrayLength(env, destination);
+    if (destination_offset > dst_len || length > dst_len - destination_offset) {
+        throw_illegal_state(env, "destination array range is out of bounds");
+        return;
+    }
+    const char *name = (*env)->GetStringUTFChars(env, export_name, NULL);
+    if (name == NULL) return;
+
+    wasmtime_kmp_instance_t *instance = (wasmtime_kmp_instance_t *) (intptr_t) instance_handle;
+    char *error = NULL;
+    if (!wasmtime_kmp_instance_enter(instance, &error)) {
+        (*env)->ReleaseStringUTFChars(env, export_name, name);
+        throw_illegal_state(env, error);
+        wasmtime_kmp_string_free(error);
+        return;
+    }
+    wasmtime_context_t *context = NULL;
+    wasmtime_memory_t memory;
+    uint8_t *data = NULL;
+    int ok = instance_export_memory(instance, name, &context, &memory, &error)
+        && memory_range(context, &memory, (size_t) offset, (size_t) length, &data, &error);
+    if (ok && length > 0) {
+        (*env)->SetByteArrayRegion(env, destination, destination_offset, length, (const jbyte *) data);
+    }
+    wasmtime_kmp_instance_leave(instance);
+    (*env)->ReleaseStringUTFChars(env, export_name, name);
+    if (!ok) {
+        throw_illegal_state(env, error);
+        wasmtime_kmp_string_free(error);
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_dev_brahmkshatriya_wasmtime_internal_NativeWasmtime_nativeMemoryWriteFrom(
+    JNIEnv *env,
+    jclass clazz,
+    jlong instance_handle,
+    jstring export_name,
+    jint offset,
+    jbyteArray source,
+    jint source_offset,
+    jint length
+) {
+    (void) clazz;
+    if (offset < 0 || source_offset < 0 || length < 0) {
+        throw_illegal_state(env, "memory offset/length must be non-negative");
+        return;
+    }
+    jsize src_len = (*env)->GetArrayLength(env, source);
+    if (source_offset > src_len || length > src_len - source_offset) {
+        throw_illegal_state(env, "source array range is out of bounds");
+        return;
+    }
+    const char *name = (*env)->GetStringUTFChars(env, export_name, NULL);
+    if (name == NULL) return;
+
+    wasmtime_kmp_instance_t *instance = (wasmtime_kmp_instance_t *) (intptr_t) instance_handle;
+    char *error = NULL;
+    if (!wasmtime_kmp_instance_enter(instance, &error)) {
+        (*env)->ReleaseStringUTFChars(env, export_name, name);
+        throw_illegal_state(env, error);
+        wasmtime_kmp_string_free(error);
+        return;
+    }
+    wasmtime_context_t *context = NULL;
+    wasmtime_memory_t memory;
+    uint8_t *data = NULL;
+    int ok = instance_export_memory(instance, name, &context, &memory, &error)
+        && memory_range(context, &memory, (size_t) offset, (size_t) length, &data, &error);
+    if (ok && length > 0) {
+        (*env)->GetByteArrayRegion(env, source, source_offset, length, (jbyte *) data);
+    }
+    wasmtime_kmp_instance_leave(instance);
     (*env)->ReleaseStringUTFChars(env, export_name, name);
     if (!ok) {
         throw_illegal_state(env, error);
