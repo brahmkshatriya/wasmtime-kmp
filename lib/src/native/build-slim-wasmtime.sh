@@ -560,7 +560,12 @@ build_target() {
     local stamp="$out/build.stamp"
     local script_hash
     script_hash="$(file_sha256 "$0")"
-    local fingerprint="wasmtime=${VERSION};rust=${RUST_VERSION};opt=${OPT_LEVEL};compiler_opt=${COMPILER_OPT_LEVEL};parallel=${PARALLEL_COMPILATION};unwind=${UNWIND_TABLES};target=${rust_target};script=${script_hash}"
+    local unwind_tables="$UNWIND_TABLES"
+    # Windows x86_64 requires SEH unwind tables; rustc rejects -C force-unwind-tables=no.
+    if [[ "$rust_target" == *-windows-* ]]; then
+        unwind_tables=1
+    fi
+    local fingerprint="wasmtime=${VERSION};rust=${RUST_VERSION};opt=${OPT_LEVEL};compiler_opt=${COMPILER_OPT_LEVEL};parallel=${PARALLEL_COMPILATION};unwind=${unwind_tables};target=${rust_target};script=${script_hash}"
 
     if [[ "${WASMTIME_REBUILD_SLIM:-0}" != "1" && -f "$archive" && -f "$stamp" ]] \
         && [[ "$(cat "$stamp")" == "$fingerprint" ]]; then
@@ -583,7 +588,7 @@ build_target() {
     export CARGO_PROFILE_RELEASE_PANIC=abort
     export CARGO_PROFILE_RELEASE_STRIP=debuginfo
     local target_rustflags="${RUSTFLAGS:-}"
-    if [[ "$UNWIND_TABLES" != "1" ]]; then
+    if [[ "$unwind_tables" != "1" ]]; then
         target_rustflags="${target_rustflags:+$target_rustflags }-C force-unwind-tables=no"
     fi
     if [[ -n "$target_rustflags" ]]; then
