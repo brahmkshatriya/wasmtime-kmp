@@ -1,4 +1,4 @@
-@file:OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+@file:OptIn(ExperimentalSerializationApi::class)
 
 package dev.brahmkshatriya.wasmtime.demo.plugin1
 
@@ -27,6 +27,7 @@ import dev.brahmkshatriya.wasmtime.extension.WasmtimeExtensionLifecycle
 import kotlinx.io.buffered
 import kotlinx.io.files.SystemFileSystem
 import kotlinx.io.readByteArray
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.cbor.Cbor
 import kotlinx.serialization.decodeFromByteArray
 import kotlinx.serialization.encodeToByteArray
@@ -35,6 +36,7 @@ import kotlinx.serialization.json.Json
 private val json = Json { ignoreUnknownKeys = true }
 private val cbor = Cbor { ignoreUnknownKeys = true }
 
+@Suppress("unused")
 object MusicPlugin : MusicExtensionClient, WasmtimeExtensionLifecycle {
     private var settings: ExtensionHostCallback? = null
     private var messageFlow: ExtensionHostCallback? = null
@@ -72,7 +74,7 @@ object MusicPlugin : MusicExtensionClient, WasmtimeExtensionLifecycle {
     }
 
     override suspend fun onInitialize() {
-        val greeting = getStringSetting("greeting", "Hello from extension")
+        val greeting = getGreetingSetting()
         emitMessage("plugin1 initialized: $greeting")
         ExtensionLog.info("Extension API initialized after host injections")
     }
@@ -208,11 +210,12 @@ object MusicPlugin : MusicExtensionClient, WasmtimeExtensionLifecycle {
         durationMs = 180_000L + id * 1_000L,
     )
 
-    private suspend fun getStringSetting(key: String, defaultValue: String): String {
+    private suspend fun getGreetingSetting(): String {
+        val defaultValue = "Hello from extension"
         val callback = settings ?: return defaultValue
         val request = SettingsRequest(
             operation = SettingsOperation.GetString,
-            key = key,
+            key = "greeting",
             defaultValue = defaultValue,
         )
         return cbor.decodeFromByteArray<SettingsResponse>(

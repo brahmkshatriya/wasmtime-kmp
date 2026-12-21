@@ -1,25 +1,25 @@
 package dev.brahmkshatriya.wasmtime
 
 /** Exception indicating the host denied a guest network operation due to sandbox permissions. */
-public class WasmtimePermissionDeniedException(
+class WasmtimePermissionDeniedException(
     message: String,
     cause: Throwable? = null,
 ) : RuntimeException(message, cause)
 
 /** Exception indicating a host network operation timed out. */
-public class WasmtimeTimeoutException(
+class WasmtimeTimeoutException(
     message: String,
     cause: Throwable? = null,
 ) : RuntimeException(message, cause)
 
 /** Result of a bounded host receive/read/accept call used by cooperative Wasm/WASI I/O bridges. */
-public sealed interface WasmtimeReceiveResult<out T> {
-    public data class Value<out T>(public val value: T) : WasmtimeReceiveResult<T>
-    public data object Closed : WasmtimeReceiveResult<Nothing>
-    public data object Timeout : WasmtimeReceiveResult<Nothing>
+sealed interface WasmtimeReceiveResult<out T> {
+    data class Value<out T>(val value: T) : WasmtimeReceiveResult<T>
+    data object Closed : WasmtimeReceiveResult<Nothing>
+    data object Timeout : WasmtimeReceiveResult<Nothing>
 }
 
-public enum class WasmtimeWebSocketFrameType {
+enum class WasmtimeWebSocketFrameType {
     Text,
     Binary,
     Close,
@@ -27,10 +27,10 @@ public enum class WasmtimeWebSocketFrameType {
     Pong,
 }
 
-public data class WasmtimeWebSocketFrame(
-    public val type: WasmtimeWebSocketFrameType,
-    public val data: ByteArray = ByteArray(0),
-    public val fin: Boolean = true,
+data class WasmtimeWebSocketFrame(
+    val type: WasmtimeWebSocketFrameType,
+    val data: ByteArray = ByteArray(0),
+    val fin: Boolean = true,
 ) {
     override fun equals(other: Any?): Boolean =
         this === other || (other is WasmtimeWebSocketFrame && type == other.type && fin == other.fin && data.contentEquals(other.data))
@@ -43,42 +43,42 @@ public data class WasmtimeWebSocketFrame(
     }
 }
 
-public data class WasmtimeWebSocketConnectRequest(
-    public val url: String,
-    public val headers: List<WasmtimeHttpHeader> = emptyList(),
+data class WasmtimeWebSocketConnectRequest(
+    val url: String,
+    val headers: List<WasmtimeHttpHeader> = emptyList(),
 )
 
-public data class WasmtimeWebSocketConnectResponse(
-    public val session: WasmtimeWebSocketSession,
-    public val responseHeaders: List<WasmtimeHttpHeader> = emptyList(),
+data class WasmtimeWebSocketConnectResponse(
+    val session: WasmtimeWebSocketSession,
+    val responseHeaders: List<WasmtimeHttpHeader> = emptyList(),
 )
 
 /** Host-owned live WebSocket session exposed to guest Ktor (`ktor-client-wasi`) clients. */
-public interface WasmtimeWebSocketSession {
-    public suspend fun send(frame: WasmtimeWebSocketFrame)
+interface WasmtimeWebSocketSession {
+    suspend fun send(frame: WasmtimeWebSocketFrame)
 
-    public suspend fun receive(timeoutMs: Long): WasmtimeReceiveResult<WasmtimeWebSocketFrame>
+    suspend fun receive(timeoutMs: Long): WasmtimeReceiveResult<WasmtimeWebSocketFrame>
 
-    public suspend fun close(code: Short = 1000, reason: String = "")
+    suspend fun close(code: Short = 1000, reason: String = "")
 
     /** Best-effort non-suspending teardown invoked on synchronous extension close. */
-    public fun closeNow() {}
+    fun closeNow() {}
 }
 
 /** Host capability used when guest code opens a WebSocket via Ktor (`ktor-client-wasi`). */
-public fun interface WasmtimeWebSocketHandler {
-    public suspend fun connect(request: WasmtimeWebSocketConnectRequest): WasmtimeWebSocketConnectResponse
+fun interface WasmtimeWebSocketHandler {
+    suspend fun connect(request: WasmtimeWebSocketConnectRequest): WasmtimeWebSocketConnectResponse
 }
 
-public data class WasmtimeSocketAddress(
-    public val host: String,
-    public val port: Int,
+data class WasmtimeSocketAddress(
+    val host: String,
+    val port: Int,
 )
 
-public data class WasmtimeUdpDatagram(
-    public val host: String,
-    public val port: Int,
-    public val data: ByteArray,
+data class WasmtimeUdpDatagram(
+    val host: String,
+    val port: Int,
+    val data: ByteArray,
 ) {
     override fun equals(other: Any?): Boolean =
         this === other || (other is WasmtimeUdpDatagram && host == other.host && port == other.port && data.contentEquals(other.data))
@@ -92,47 +92,47 @@ public data class WasmtimeUdpDatagram(
 }
 
 /** Host-owned connected TCP socket exposed to guest Ktor (`ktor-network`) clients. */
-public interface WasmtimeTcpSocket {
-    public val localAddress: WasmtimeSocketAddress
-    public val remoteAddress: WasmtimeSocketAddress
+interface WasmtimeTcpSocket {
+    val localAddress: WasmtimeSocketAddress
+    val remoteAddress: WasmtimeSocketAddress
 
-    public suspend fun read(maxBytes: Int, timeoutMs: Long): WasmtimeReceiveResult<ByteArray>
+    suspend fun read(maxBytes: Int, timeoutMs: Long): WasmtimeReceiveResult<ByteArray>
 
-    public suspend fun write(bytes: ByteArray)
+    suspend fun write(bytes: ByteArray)
 
-    public suspend fun close()
+    suspend fun close()
 
-    public fun closeNow() {}
+    fun closeNow() {}
 }
 
 /** Host-owned bound TCP server socket exposed to guest Ktor (`ktor-network`) servers. */
-public interface WasmtimeTcpServerSocket {
-    public val localAddress: WasmtimeSocketAddress
+interface WasmtimeTcpServerSocket {
+    val localAddress: WasmtimeSocketAddress
 
-    public suspend fun accept(timeoutMs: Long): WasmtimeReceiveResult<WasmtimeTcpSocket>
+    suspend fun accept(timeoutMs: Long): WasmtimeReceiveResult<WasmtimeTcpSocket>
 
-    public suspend fun close()
+    suspend fun close()
 
-    public fun closeNow() {}
+    fun closeNow() {}
 }
 
 /** Host-owned bound or connected UDP datagram socket exposed to guest Ktor (`ktor-network`). */
-public interface WasmtimeUdpSocket {
-    public val localAddress: WasmtimeSocketAddress
-    public val remoteAddress: WasmtimeSocketAddress?
+interface WasmtimeUdpSocket {
+    val localAddress: WasmtimeSocketAddress
+    val remoteAddress: WasmtimeSocketAddress?
 
-    public suspend fun send(host: String, port: Int, data: ByteArray)
+    suspend fun send(host: String, port: Int, data: ByteArray)
 
-    public suspend fun receive(timeoutMs: Long): WasmtimeReceiveResult<WasmtimeUdpDatagram>
+    suspend fun receive(timeoutMs: Long): WasmtimeReceiveResult<WasmtimeUdpDatagram>
 
-    public suspend fun close()
+    suspend fun close()
 
-    public fun closeNow() {}
+    fun closeNow() {}
 }
 
 /** Host capability used when guest code opens raw TCP or UDP sockets via Ktor (`ktor-network`). */
-public interface WasmtimeSocketHandler {
-    public suspend fun connectTcp(
+interface WasmtimeSocketHandler {
+    suspend fun connectTcp(
         host: String,
         port: Int,
         timeoutMs: Long? = null,
@@ -142,7 +142,7 @@ public interface WasmtimeSocketHandler {
         throw UnsupportedOperationException("TCP sockets are not supported on this host")
     }
 
-    public suspend fun bindTcp(
+    suspend fun bindTcp(
         localHost: String,
         localPort: Int,
         backlog: Int = 511,
@@ -151,7 +151,7 @@ public interface WasmtimeSocketHandler {
         throw UnsupportedOperationException("TCP server bind is not supported on this host")
     }
 
-    public suspend fun bindUdp(
+    suspend fun bindUdp(
         localHost: String,
         localPort: Int,
         broadcast: Boolean = false,
@@ -160,7 +160,7 @@ public interface WasmtimeSocketHandler {
         throw UnsupportedOperationException("UDP sockets are not supported on this host")
     }
 
-    public suspend fun connectUdp(
+    suspend fun connectUdp(
         host: String,
         port: Int,
         localHost: String? = null,

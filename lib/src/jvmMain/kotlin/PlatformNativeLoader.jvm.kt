@@ -1,6 +1,7 @@
 package dev.brahmkshatriya.wasmtime.internal
 
 import java.nio.file.Files
+import java.nio.file.Paths
 import java.nio.file.StandardCopyOption
 
 internal actual object PlatformNativeLoader {
@@ -36,5 +37,5 @@ internal actual object PlatformNativeLoader {
     actual fun cacheDirectory(): String? =
         System.getProperty("user.home")
             ?.takeIf(String::isNotBlank)
-            ?.let { java.nio.file.Paths.get(it, ".cache", "wasmtime-kmp").toString() }
+            ?.let { Paths.get(it, ".cache", "wasmtime-kmp").toString() }
 }

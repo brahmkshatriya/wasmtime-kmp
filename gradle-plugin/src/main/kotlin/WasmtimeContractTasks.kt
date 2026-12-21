@@ -319,37 +319,7 @@ abstract class GenerateWasmtimeHostProxyTask @Inject constructor(
         }
         val functionOverrides = methods
             .filter { it.kind == ContractMemberKind.FUNCTION }
-            .joinToString("\n\n") { method ->
-                val parameters = method.parameterTypes.mapIndexed { index, type -> "p$index: $type" }.joinToString(", ")
-                val singleRawBytes = method.parameterTypes.size == 1 && method.parameterTypes[0] == "kotlin.ByteArray"
-                val payload = when {
-                    method.parameterTypes.isEmpty() -> "ByteArray(0)"
-                    singleRawBytes -> "p0"
-                    else -> {
-                        val elements = method.parameterTypes.mapIndexed { index, type ->
-                            encodeValueExpression(type, "p$index")
-                        }.joinToString(",\n            ")
-                        """encodeWasmtimeArguments(
-            $elements
-        )"""
-                    }
-                }
-                val suspendModifier = if (method.isSuspend) "suspend " else ""
-                val invoke = if (method.isSuspend) "transport.invoke" else "transport.invokeSync"
-                if (method.returnType == "kotlin.Unit") {
-                    """    override ${suspendModifier}fun ${method.name}($parameters): kotlin.Unit {
-        val arguments = $payload
-        $invoke(${method.methodId}, arguments)
-    }"""
-                } else {
-                    val decoded = decodeValueExpression(method.returnType, "bytes")
-                    """    override ${suspendModifier}fun ${method.name}($parameters): ${method.returnType} {
-        val arguments = $payload
-        val bytes = $invoke(${method.methodId}, arguments)
-        return $decoded
-    }"""
-                }
-            }
+            .joinToString("\n\n", transform = ::renderHostProxyFunction)
         val propertyOverrides = methods
             .filter { it.kind != ContractMemberKind.FUNCTION }
             .groupBy(ContractMethod::name)
@@ -465,6 +435,37 @@ abstract class GenerateWasmtimeHostProxyTask @Inject constructor(
         )
     }
 
+    private fun renderHostProxyFunction(method: ContractMethod): String {
+        val parameters = method.parameterTypes.mapIndexed { index, type -> "p$index: $type" }.joinToString(", ")
+        val singleRawBytes = method.parameterTypes.size == 1 && method.parameterTypes[0] == "kotlin.ByteArray"
+        val payload = when {
+            method.parameterTypes.isEmpty() -> "ByteArray(0)"
+            singleRawBytes -> "p0"
+            else -> {
+                val elements = method.parameterTypes.mapIndexed { index, type ->
+                    encodeValueExpression(type, "p$index")
+                }.joinToString(",\n            ")
+                """encodeWasmtimeArguments(
+            $elements
+        )"""
+            }
+        }
+        val suspendModifier = if (method.isSuspend) "suspend " else ""
+        val invoke = if (method.isSuspend) "transport.invoke" else "transport.invokeSync"
+        return if (method.returnType == "kotlin.Unit") {
+            """    override ${suspendModifier}fun ${method.name}($parameters): kotlin.Unit {
+        val arguments = $payload
+        $invoke(${method.methodId}, arguments)
+    }"""
+        } else {
+            val decoded = decodeValueExpression(method.returnType, "bytes")
+            """    override ${suspendModifier}fun ${method.name}($parameters): ${method.returnType} {
+        val arguments = $payload
+        val bytes = $invoke(${method.methodId}, arguments)
+        return $decoded
+    }"""
+        }
+    }
 }
 
 private fun buildScalarHelpers(
@@ -573,6 +574,7 @@ private fun readContractIsolated(
         classpath(toolClasspath)
         classpath(self)
         mainClass.set(WasmtimeContractAbiToolMain::class.java.name)
+        jvmArgs("--enable-native-access=ALL-UNNAMED")
         args(contractFqName)
         args(files.map(File::getAbsolutePath))
         standardOutput = stdout

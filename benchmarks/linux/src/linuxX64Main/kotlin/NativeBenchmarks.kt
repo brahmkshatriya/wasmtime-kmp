@@ -9,6 +9,7 @@ import kotlinx.io.buffered
 import kotlinx.io.files.Path
 import kotlinx.io.files.SystemFileSystem
 import kotlinx.io.readByteArray
+import kotlin.time.Duration.Companion.milliseconds
 
 internal object NativeBenchmarks {
     fun compute(iterations: Int, seed: Int): Int {
@@ -40,7 +41,7 @@ internal object NativeBenchmarks {
     }
 
     suspend fun delayOneMillis(count: Int): Int {
-        repeat(count) { delay(1) }
+        repeat(count) { delay(1.milliseconds) }
         return count
     }
 

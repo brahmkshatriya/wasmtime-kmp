@@ -40,9 +40,6 @@ val hostArchTag = when (osArchLower) {
     "x86_64", "amd64" -> "x86_64"
     else -> osArchLower
 }
-val exeSuffix = if (hostOsTag == "windows") ".exe" else ""
-val bundledPrunerOutputDir = layout.buildDirectory.dir("generated/wasm-type-pruner-bin")
-
 val buildBundledWasmTypePruner = tasks.register("buildBundledWasmTypePruner") {
     group = "build"
     description = "Builds and stages the host wasm-type-pruner executable into plugin resources."
@@ -52,8 +49,8 @@ val buildBundledWasmTypePruner = tasks.register("buildBundledWasmTypePruner") {
     val prunerTempDir = layout.buildDirectory.dir("tmp/wasm-type-pruner-build")
     val repoRootDir = layout.projectDirectory.dir("..").asFile
     val osArch = "$hostOsTag-$hostArchTag"
-    val suffix = exeSuffix
-    val outDirProvider = bundledPrunerOutputDir
+    val suffix = if (hostOsTag == "windows") ".exe" else ""
+    val outDirProvider = layout.buildDirectory.dir("generated/wasm-type-pruner-bin")
 
     inputs.file(cargoToml)
     inputs.file(cargoLock)

@@ -21,18 +21,6 @@ internal fun encodeBoundedHttpResponse(
     return EncodedHttpResponse(metadata, response.body)
 }
 
-internal fun encodeHttpRequestMetadata(request: WasmtimeHttpRequest): ByteArray =
-    encodeHttpFields(
-        buildList {
-            add(request.method)
-            add(request.url)
-            request.headers.forEach { header ->
-                add(header.name)
-                add(header.value)
-            }
-        },
-    )
-
 internal fun decodeHttpRequestMetadata(
     metadata: ByteArray,
     body: ByteArray,
@@ -61,23 +49,6 @@ internal fun encodeHttpResponseMetadata(response: WasmtimeHttpResponse): ByteArr
             }
         },
     )
-
-internal fun decodeHttpResponseMetadata(
-    metadata: ByteArray,
-    body: ByteArray,
-): WasmtimeHttpResponse {
-    val fields = decodeHttpFields(metadata)
-    require(fields.isNotEmpty() && (fields.size - 1) % 2 == 0) {
-        "invalid HTTP response metadata"
-    }
-    return WasmtimeHttpResponse(
-        statusCode = fields[0].toInt(),
-        headers = fields.drop(1).chunked(2).map { pair ->
-            WasmtimeHttpHeader(pair[0], pair[1])
-        },
-        body = body,
-    )
-}
 
 private fun encodeHttpFields(fields: List<String>): ByteArray {
     val encoded = fields.map { field ->

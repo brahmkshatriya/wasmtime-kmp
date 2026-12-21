@@ -1,4 +1,4 @@
-@file:OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+@file:OptIn(ExperimentalSerializationApi::class)
 
 package dev.brahmkshatriya.wasmtime.demo
 
@@ -12,6 +12,7 @@ import dev.brahmkshatriya.wasmtime.generated.MusicExtensionClientWasmtimeProxy
 import dev.brahmkshatriya.wasmtime.generated.WasmtimeBundledExtensions
 import dev.brahmkshatriya.wasmtime.loadWasmtimeBundledRuntime
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.cbor.Cbor
 import kotlinx.serialization.decodeFromByteArray
 import kotlinx.serialization.encodeToByteArray

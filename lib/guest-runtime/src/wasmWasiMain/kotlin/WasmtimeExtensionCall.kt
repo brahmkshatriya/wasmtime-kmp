@@ -16,6 +16,10 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.Runnable
 import kotlin.coroutines.Continuation
 import kotlin.coroutines.CoroutineContext
+import kotlin.coroutines.EmptyCoroutineContext
+import kotlin.coroutines.intrinsics.COROUTINE_SUSPENDED
+import kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn
+import kotlin.coroutines.resume
 import kotlin.coroutines.startCoroutine
 import kotlin.wasm.ExperimentalWasmInterop
 import kotlin.wasm.WasmExport
@@ -32,7 +36,7 @@ private var registeredExtensionCall: WasmtimeExtensionCall? = null
  * Host runtimes bundle `guest-runtime` once per instance; thin extension modules register their
  * call dispatcher from `main()` instead of duplicating the 11 `@WasmExport` entry points.
  */
-public fun registerWasmtimeExtensionCall(call: WasmtimeExtensionCall) {
+fun registerWasmtimeExtensionCall(call: WasmtimeExtensionCall) {
     registeredExtensionCall = call
 }
 
@@ -41,10 +45,12 @@ private fun activeExtensionCall(): WasmtimeExtensionCall =
         "No WasmtimeExtensionCall registered in guest-runtime; call registerWasmtimeExtensionCall(...) from main()"
     )
 
+@Suppress("unused")
 @WasmExport("__wasmtime_extension_argument_prepare")
 internal fun wasmtimeRuntimeExtensionArgumentPrepare(length: Int, unused: Int): Int =
     activeExtensionCall().prepareArguments(length)
 
+@Suppress("unused")
 @WasmExport("__wasmtime_extension_argument_window")
 internal fun wasmtimeRuntimeExtensionArgumentWindow(chunkLength: Int, unused: Int): Int =
     activeExtensionCall().prepareArgumentWindow(chunkLength)
@@ -53,22 +59,27 @@ internal fun wasmtimeRuntimeExtensionArgumentWindow(chunkLength: Int, unused: In
 internal fun wasmtimeRuntimeExtensionArgumentCommit(offset: Int, chunkLength: Int): Int =
     activeExtensionCall().commitArgumentWindow(offset, chunkLength)
 
+@Suppress("unused")
 @WasmExport("__wasmtime_extension_start")
 internal fun wasmtimeRuntimeExtensionStart(methodId: Int, unused: Int): Int =
     activeExtensionCall().start(methodId)
 
+@Suppress("unused")
 @WasmExport("__wasmtime_extension_poll")
 internal fun wasmtimeRuntimeExtensionPoll(elapsedMillis: Int, unused: Int): Int =
     activeExtensionCall().poll(elapsedMillis)
 
+@Suppress("unused")
 @WasmExport("__wasmtime_extension_next_wake_millis")
 internal fun wasmtimeRuntimeExtensionNextWakeMillis(unused1: Int, unused2: Int): Int =
     activeExtensionCall().nextWakeMillis()
 
+@Suppress("unused")
 @WasmExport("__wasmtime_extension_cancel")
 internal fun wasmtimeRuntimeExtensionCancel(unused1: Int, unused2: Int): Int =
     activeExtensionCall().cancel()
 
+@Suppress("unused")
 @WasmExport("__wasmtime_extension_result_length")
 internal fun wasmtimeRuntimeExtensionResultLength(unused1: Int, unused2: Int): Int =
     activeExtensionCall().resultLength()
@@ -77,6 +88,7 @@ internal fun wasmtimeRuntimeExtensionResultLength(unused1: Int, unused2: Int): I
 internal fun wasmtimeRuntimeExtensionResultWindow(offset: Int, chunkLength: Int): Int =
     activeExtensionCall().resultWindow(offset, chunkLength)
 
+@Suppress("unused")
 @WasmExport("__wasmtime_extension_error_length")
 internal fun wasmtimeRuntimeExtensionErrorLength(unused1: Int, unused2: Int): Int =
     activeExtensionCall().errorLength()
@@ -86,10 +98,11 @@ internal fun wasmtimeRuntimeExtensionErrorWindow(offset: Int, chunkLength: Int):
     activeExtensionCall().errorWindow(offset, chunkLength)
 
 /** Guest-side coroutine state machine used by generated Wasmtime extension adapters. */
-public class WasmtimeExtensionCall(
+class WasmtimeExtensionCall(
     private val execute: suspend (methodId: Int, arguments: ByteArray) -> WasmtimeExtensionExecution,
 ) {
     private val dispatcher = ExtensionDispatcher()
+    private val transferWindow = PersistentLinearWindow()
 
     private var state: Int = IDLE
     private var operation: CompletableJob? = null
@@ -101,8 +114,9 @@ public class WasmtimeExtensionCall(
     private var errorBytes: ByteArray = ByteArray(0)
 
     /** Allocates the host-to-guest argument payload for the next call. */
-    public fun prepareArguments(length: Int): Int {
+    fun prepareArguments(length: Int): Int {
         if (state == PENDING || length < 0) return -1
+        transferWindow.release()
         argumentBytes = ByteArray(length)
         argumentWindowPtr = 0
         argumentWindowCapacity = 0
@@ -113,16 +127,14 @@ public class WasmtimeExtensionCall(
      * Reserves a linear-memory transfer window of [chunkLength] bytes for bulk argument copying
      * from the host, returning the linear-memory byte address or `-1` on failure.
      */
-    public fun prepareArgumentWindow(chunkLength: Int): Int {
+    fun prepareArgumentWindow(chunkLength: Int): Int {
         if (state == PENDING || chunkLength < 0 || chunkLength > argumentBytes.size) return -1
         if (chunkLength == 0) {
             argumentWindowPtr = 0
             argumentWindowCapacity = 0
             return 0
         }
-        val ptr = withScopedMemoryAllocator { allocator ->
-            allocator.allocate(chunkLength).address.toInt()
-        }
+        val ptr = transferWindow.allocate(chunkLength).address.toInt()
         argumentWindowPtr = ptr
         argumentWindowCapacity = chunkLength
         return ptr
@@ -132,7 +144,7 @@ public class WasmtimeExtensionCall(
      * Commits [chunkLength] bytes written by the host into the window returned by
      * [prepareArgumentWindow] into [argumentBytes] starting at [offset].
      */
-    public fun commitArgumentWindow(offset: Int, chunkLength: Int): Int {
+    fun commitArgumentWindow(offset: Int, chunkLength: Int): Int {
         if (state == PENDING || offset < 0 || chunkLength < 0) return -1
         if (chunkLength > argumentWindowCapacity || offset > argumentBytes.size - chunkLength) return -1
         if (chunkLength > 0) {
@@ -142,9 +154,10 @@ public class WasmtimeExtensionCall(
     }
 
     /** Starts [methodId] unless another operation is already pending. */
-    public fun start(methodId: Int): Int {
+    fun start(methodId: Int): Int {
         if (state == PENDING) return PENDING
 
+        transferWindow.release()
         operation?.cancel()
         operation = null
         dispatcher.reset()
@@ -202,15 +215,15 @@ public class WasmtimeExtensionCall(
     }
 
     /** Advances guest virtual time by [elapsedMillis], runs ready coroutines, and returns the current state. */
-    public fun poll(elapsedMillis: Int): Int {
+    fun poll(elapsedMillis: Int): Int {
         if (state != PENDING) return state
         dispatcher.advance(elapsedMillis.coerceAtLeast(0))
         return state
     }
 
-    public fun nextWakeMillis(): Int = if (state == PENDING) dispatcher.nextWakeMillis() else 0
+    fun nextWakeMillis(): Int = if (state == PENDING) dispatcher.nextWakeMillis() else 0
 
-    public fun cancel(): Int {
+    fun cancel(): Int {
         if (state == PENDING) {
             operation?.cancel(CancellationException("host cancelled extension call"))
             dispatcher.runReady()
@@ -228,31 +241,78 @@ public class WasmtimeExtensionCall(
         return state
     }
 
-    public fun resultLength(): Int = if (state == SUCCESS) resultBytes.size else -1
+    fun resultLength(): Int = if (state == SUCCESS) resultBytes.size else -1
 
     /** Copies `[offset, offset + chunkLength)` of [resultBytes] into linear memory and returns its pointer. */
-    public fun resultWindow(offset: Int, chunkLength: Int): Int {
+    fun resultWindow(offset: Int, chunkLength: Int): Int {
         if (state != SUCCESS || offset < 0 || chunkLength < 0 || offset > resultBytes.size - chunkLength) return -1
         if (chunkLength == 0) return 0
-        return withScopedMemoryAllocator { allocator ->
-            val ptr = allocator.allocate(chunkLength)
-            copyBytesToPointer(resultBytes, offset, ptr, chunkLength)
-            ptr.address.toInt()
-        }
+        val ptr = transferWindow.allocate(chunkLength)
+        copyBytesToPointer(resultBytes, offset, ptr, chunkLength)
+        return ptr.address.toInt()
     }
 
-    public fun errorLength(): Int = if (state == FAILURE || state == CANCELLED) errorBytes.size else 0
+    fun errorLength(): Int = if (state == FAILURE || state == CANCELLED) errorBytes.size else 0
 
     /** Copies `[offset, offset + chunkLength)` of [errorBytes] into linear memory and returns its pointer. */
-    public fun errorWindow(offset: Int, chunkLength: Int): Int {
+    fun errorWindow(offset: Int, chunkLength: Int): Int {
         if ((state != FAILURE && state != CANCELLED) || offset < 0 || chunkLength < 0 || offset > errorBytes.size - chunkLength) {
             return -1
         }
         if (chunkLength == 0) return 0
-        return withScopedMemoryAllocator { allocator ->
-            val ptr = allocator.allocate(chunkLength)
-            copyBytesToPointer(errorBytes, offset, ptr, chunkLength)
-            ptr.address.toInt()
+        val ptr = transferWindow.allocate(chunkLength)
+        copyBytesToPointer(errorBytes, offset, ptr, chunkLength)
+        return ptr.address.toInt()
+    }
+
+    /**
+     * Keeps a linear-memory transfer buffer genuinely allocated in Kotlin/Wasm's `FreeListAllocator`
+     * across `@WasmExport` boundaries so `onExportedFunctionExit` hooks (such as `kotlinx.coroutines`'s
+     * WASI `runEventLoop`) cannot reclaim and overwrite the window before the host reads or writes it.
+     */
+    private class PersistentLinearWindow {
+        private var pointer: Pointer = Pointer(0u)
+        private var capacity: Int = 0
+        private var releaseContinuation: Continuation<Unit>? = null
+
+        fun allocate(size: Int): Pointer {
+            require(size > 0) { "linear transfer window size must be positive: $size" }
+            if (releaseContinuation != null && size <= capacity) {
+                return pointer
+            }
+            release()
+            var allocated = Pointer(0u)
+            val hold: suspend () -> Unit = {
+                withScopedMemoryAllocator { allocator ->
+                    allocated = allocator.allocate(size)
+                    suspendCoroutineUninterceptedOrReturn<Unit> { continuation ->
+                        releaseContinuation = continuation
+                        COROUTINE_SUSPENDED
+                    }
+                }
+            }
+            hold.startCoroutine(NoopContinuation)
+            check(releaseContinuation != null && allocated.address != 0u) {
+                "failed to retain linear memory window of $size bytes"
+            }
+            pointer = allocated
+            capacity = size
+            return allocated
+        }
+
+        fun release() {
+            val continuation = releaseContinuation ?: return
+            releaseContinuation = null
+            pointer = Pointer(0u)
+            capacity = 0
+            continuation.resume(Unit)
+        }
+
+        private object NoopContinuation : Continuation<Unit> {
+            override val context: CoroutineContext = EmptyCoroutineContext
+            override fun resumeWith(result: Result<Unit>) {
+                result.getOrThrow()
+            }
         }
     }
 
@@ -283,7 +343,8 @@ public class WasmtimeExtensionCall(
         }
 
         fun advance(elapsedMillis: Int) {
-            virtualTimeMillis += elapsedMillis.toLong()
+            val safeElapsed = elapsedMillis.coerceAtLeast(0).toLong()
+            virtualTimeMillis = addMillisSaturated(virtualTimeMillis, safeElapsed)
             if (scheduled.isNotEmpty()) {
                 val due = scheduled.filter { !it.disposed && it.dueAtMillis <= virtualTimeMillis }
                 scheduled.removeAll { it.disposed || it.dueAtMillis <= virtualTimeMillis }
@@ -299,8 +360,13 @@ public class WasmtimeExtensionCall(
             return (dueAt - virtualTimeMillis).coerceAtLeast(0L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
         }
 
-        private fun schedule(delayMillis: Long, action: () -> Unit): ScheduledTask =
-            ScheduledTask(virtualTimeMillis + delayMillis.coerceAtLeast(0L), action).also(scheduled::add)
+        private fun schedule(delayMillis: Long, action: () -> Unit): ScheduledTask {
+            val safeDelay = delayMillis.coerceAtLeast(0L)
+            return ScheduledTask(addMillisSaturated(virtualTimeMillis, safeDelay), action).also(scheduled::add)
+        }
+
+        private fun addMillisSaturated(base: Long, delta: Long): Long =
+            if (delta > Long.MAX_VALUE - base) Long.MAX_VALUE else base + delta
     }
 
     private class ScheduledTask(val dueAtMillis: Long, val action: () -> Unit) : DisposableHandle {
@@ -309,26 +375,26 @@ public class WasmtimeExtensionCall(
         override fun dispose() { disposed = true }
     }
 
-    public companion object {
-        public const val PENDING: Int = 0
-        public const val SUCCESS: Int = 1
-        public const val FAILURE: Int = 2
-        public const val CANCELLED: Int = 3
+    companion object {
+        const val PENDING: Int = 0
+        const val SUCCESS: Int = 1
+        const val FAILURE: Int = 2
+        const val CANCELLED: Int = 3
         private const val IDLE: Int = -1
     }
 }
 
 
 /** Plain cross-module completion value returned by generated extension adapters. */
-public class WasmtimeExtensionExecution private constructor(
-    public val state: Int,
-    public val payload: ByteArray,
+class WasmtimeExtensionExecution private constructor(
+    val state: Int,
+    val payload: ByteArray,
 ) {
-    public companion object {
-        public fun success(bytes: ByteArray): WasmtimeExtensionExecution =
+    companion object {
+        fun success(bytes: ByteArray): WasmtimeExtensionExecution =
             WasmtimeExtensionExecution(WasmtimeExtensionCall.SUCCESS, bytes)
 
-        public fun failure(
+        fun failure(
             type: String,
             message: String,
             stack: String = "",
@@ -337,7 +403,7 @@ public class WasmtimeExtensionExecution private constructor(
             encodeFailurePayload(type, message, stack),
         )
 
-        public fun cancelled(
+        fun cancelled(
             type: String = "CancellationException",
             message: String = "extension call cancelled",
             stack: String = "",

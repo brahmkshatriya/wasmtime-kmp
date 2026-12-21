@@ -1,51 +1,51 @@
 package dev.brahmkshatriya.wasmtime
 
-public data class WasmtimePointerLength(
-    public val pointer: Int,
-    public val length: Int,
+data class WasmtimePointerLength(
+    val pointer: Int,
+    val length: Int,
 ) {
     init {
         require(pointer >= 0) { "pointer must be >= 0" }
         require(length >= 0) { "length must be >= 0" }
     }
 
-    public fun arguments(): List<WasmValue> =
+    fun arguments(): List<WasmValue> =
         listOf(WasmValue.I32(pointer), WasmValue.I32(length))
 }
 
-public class WasmtimeCAllocation internal constructor(
-    public val pointer: Int,
-    public val length: Int,
-    public val allocatedBytes: Int,
+class WasmtimeCAllocation internal constructor(
+    val pointer: Int,
+    val length: Int,
+    val allocatedBytes: Int,
 ) {
-    public val region: WasmtimePointerLength
+    val region: WasmtimePointerLength
         get() = WasmtimePointerLength(pointer, length)
 
-    public fun arguments(): List<WasmValue> = region.arguments()
+    fun arguments(): List<WasmValue> = region.arguments()
 }
 
-public sealed interface WasmtimeCDeallocator {
-    public data object None : WasmtimeCDeallocator
+sealed interface WasmtimeCDeallocator {
+    data object None : WasmtimeCDeallocator
 
-    public data class Pointer(
-        public val exportName: String = "free",
+    data class Pointer(
+        val exportName: String = "free",
     ) : WasmtimeCDeallocator
 
-    public data class PointerLength(
-        public val exportName: String = "free",
+    data class PointerLength(
+        val exportName: String = "free",
     ) : WasmtimeCDeallocator
 }
 
-public enum class WasmtimePointerLengthPacking {
+enum class WasmtimePointerLengthPacking {
     PointerHighLengthLow,
     LengthHighPointerLow,
 }
 
-public data class WasmtimeCAbiConfig(
-    public val memoryExport: String = "memory",
-    public val allocatorExport: String? = "alloc",
-    public val deallocator: WasmtimeCDeallocator = WasmtimeCDeallocator.None,
-    public val maxCStringBytes: Int = 1024 * 1024,
+data class WasmtimeCAbiConfig(
+    val memoryExport: String = "memory",
+    val allocatorExport: String? = "alloc",
+    val deallocator: WasmtimeCDeallocator = WasmtimeCDeallocator.None,
+    val maxCStringBytes: Int = 1024 * 1024,
 ) {
     init {
         require(memoryExport.isNotBlank()) { "memoryExport must not be blank" }
@@ -56,14 +56,14 @@ public data class WasmtimeCAbiConfig(
     }
 }
 
-public class WasmtimeCAbi internal constructor(
+class WasmtimeCAbi internal constructor(
     private val instance: WasmtimeInstance,
-    public val config: WasmtimeCAbiConfig,
+    val config: WasmtimeCAbiConfig,
 ) {
-    public val memory: WasmtimeMemory
+    val memory: WasmtimeMemory
         get() = instance.memory(config.memoryExport)
 
-    public fun allocate(length: Int): WasmtimeCAllocation {
+    fun allocate(length: Int): WasmtimeCAllocation {
         require(length >= 0) { "length must be >= 0" }
         return allocateExact(
             logicalLength = length,
@@ -71,17 +71,17 @@ public class WasmtimeCAbi internal constructor(
         )
     }
 
-    public fun writeBytes(bytes: ByteArray): WasmtimeCAllocation =
+    fun writeBytes(bytes: ByteArray): WasmtimeCAllocation =
         allocate(bytes.size).also { allocation ->
             if (bytes.isNotEmpty()) {
                 memory.write(allocation.pointer, bytes)
             }
         }
 
-    public fun writeUtf8(value: String): WasmtimeCAllocation =
+    fun writeUtf8(value: String): WasmtimeCAllocation =
         writeBytes(value.encodeToByteArray())
 
-    public fun writeCString(value: String): WasmtimeCAllocation {
+    fun writeCString(value: String): WasmtimeCAllocation {
         require('\u0000' !in value) {
             "C strings must not contain embedded NUL characters"
         }
@@ -97,19 +97,19 @@ public class WasmtimeCAbi internal constructor(
         return allocation
     }
 
-    public fun readBytes(region: WasmtimePointerLength): ByteArray =
+    fun readBytes(region: WasmtimePointerLength): ByteArray =
         memory.read(region.pointer, region.length)
 
-    public fun readBytes(pointer: Int, length: Int): ByteArray =
+    fun readBytes(pointer: Int, length: Int): ByteArray =
         readBytes(WasmtimePointerLength(pointer, length))
 
-    public fun readUtf8(region: WasmtimePointerLength): String =
+    fun readUtf8(region: WasmtimePointerLength): String =
         memory.readUtf8(region.pointer, region.length)
 
-    public fun readUtf8(pointer: Int, length: Int): String =
+    fun readUtf8(pointer: Int, length: Int): String =
         readUtf8(WasmtimePointerLength(pointer, length))
 
-    public fun readCString(
+    fun readCString(
         pointer: Int,
         maxBytes: Int = config.maxCStringBytes,
     ): String = readCStringBytes(
@@ -119,13 +119,13 @@ public class WasmtimeCAbi internal constructor(
         read = memory::read,
     ).decodeToString()
 
-    public fun readNullableCString(
+    fun readNullableCString(
         pointer: Int,
         maxBytes: Int = config.maxCStringBytes,
     ): String? =
         if (pointer == 0) null else readCString(pointer, maxBytes)
 
-    public fun release(allocation: WasmtimeCAllocation) {
+    fun release(allocation: WasmtimeCAllocation) {
         when (val deallocator = config.deallocator) {
             WasmtimeCDeallocator.None -> Unit
 
@@ -152,27 +152,27 @@ public class WasmtimeCAbi internal constructor(
         }
     }
 
-    public fun <T> withBytes(
+    fun <T> withBytes(
         bytes: ByteArray,
         block: (WasmtimeCAllocation) -> T,
     ): T = withAllocation(writeBytes(bytes), block)
 
-    public fun <T> withUtf8(
+    fun <T> withUtf8(
         value: String,
         block: (WasmtimeCAllocation) -> T,
     ): T = withAllocation(writeUtf8(value), block)
 
-    public fun <T> withCString(
+    fun <T> withCString(
         value: String,
         block: (WasmtimeCAllocation) -> T,
     ): T = withAllocation(writeCString(value), block)
 
-    public fun nullableRegion(
+    fun nullableRegion(
         allocation: WasmtimeCAllocation?,
     ): WasmtimePointerLength =
         allocation?.region ?: WasmtimePointerLength(0, 0)
 
-    public fun pack(
+    fun pack(
         region: WasmtimePointerLength,
         packing: WasmtimePointerLengthPacking =
             WasmtimePointerLengthPacking.PointerHighLengthLow,
@@ -189,13 +189,13 @@ public class WasmtimeCAbi internal constructor(
         return bits.toLong()
     }
 
-    public fun pack(
+    fun pack(
         allocation: WasmtimeCAllocation,
         packing: WasmtimePointerLengthPacking =
             WasmtimePointerLengthPacking.PointerHighLengthLow,
     ): Long = pack(allocation.region, packing)
 
-    public fun unpack(
+    fun unpack(
         packed: Long,
         packing: WasmtimePointerLengthPacking =
             WasmtimePointerLengthPacking.PointerHighLengthLow,
@@ -225,59 +225,59 @@ public class WasmtimeCAbi internal constructor(
         )
     }
 
-    public fun unpack(
+    fun unpack(
         value: WasmValue.I64,
         packing: WasmtimePointerLengthPacking =
             WasmtimePointerLengthPacking.PointerHighLengthLow,
     ): WasmtimePointerLength =
         unpack(value.value, packing)
 
-    public fun readPackedBytes(
+    fun readPackedBytes(
         packed: Long,
         packing: WasmtimePointerLengthPacking =
             WasmtimePointerLengthPacking.PointerHighLengthLow,
     ): ByteArray =
         readBytes(unpack(packed, packing))
 
-    public fun readPackedUtf8(
+    fun readPackedUtf8(
         packed: Long,
         packing: WasmtimePointerLengthPacking =
             WasmtimePointerLengthPacking.PointerHighLengthLow,
     ): String =
         readUtf8(unpack(packed, packing))
 
-    public fun readNullablePackedUtf8(
+    fun readNullablePackedUtf8(
         packed: Long,
         packing: WasmtimePointerLengthPacking =
             WasmtimePointerLengthPacking.PointerHighLengthLow,
     ): String? =
         if (packed == 0L) null else readPackedUtf8(packed, packing)
 
-    public fun writeIntArray(
+    fun writeIntArray(
         values: IntArray,
     ): WasmtimeCAllocation =
         writeBytes(values.toLittleEndianBytes())
 
-    public fun readIntArray(
+    fun readIntArray(
         pointer: Int,
         count: Int,
     ): IntArray =
         readBytes(pointer, checkedByteSize(count, 4))
             .toIntArrayLittleEndian()
 
-    public fun writeLongArray(
+    fun writeLongArray(
         values: LongArray,
     ): WasmtimeCAllocation =
         writeBytes(values.toLittleEndianBytes())
 
-    public fun readLongArray(
+    fun readLongArray(
         pointer: Int,
         count: Int,
     ): LongArray =
         readBytes(pointer, checkedByteSize(count, 8))
             .toLongArrayLittleEndian()
 
-    public fun writeFloatArray(
+    fun writeFloatArray(
         values: FloatArray,
     ): WasmtimeCAllocation =
         writeIntArray(
@@ -286,7 +286,7 @@ public class WasmtimeCAbi internal constructor(
             },
         )
 
-    public fun readFloatArray(
+    fun readFloatArray(
         pointer: Int,
         count: Int,
     ): FloatArray {
@@ -296,7 +296,7 @@ public class WasmtimeCAbi internal constructor(
         }
     }
 
-    public fun writeDoubleArray(
+    fun writeDoubleArray(
         values: DoubleArray,
     ): WasmtimeCAllocation =
         writeLongArray(
@@ -305,7 +305,7 @@ public class WasmtimeCAbi internal constructor(
             },
         )
 
-    public fun readDoubleArray(
+    fun readDoubleArray(
         pointer: Int,
         count: Int,
     ): DoubleArray {
@@ -364,19 +364,19 @@ public class WasmtimeCAbi internal constructor(
     }
 }
 
-public fun WasmtimeInstance.cAbi(
+fun WasmtimeInstance.cAbi(
     config: WasmtimeCAbiConfig = WasmtimeCAbiConfig(),
 ): WasmtimeCAbi =
     WasmtimeCAbi(this, config)
 
-public fun WasmtimeCallerMemory.readUtf8(
+fun WasmtimeCallerMemory.readUtf8(
     pointer: Int,
     length: Int,
     exportName: String = "memory",
 ): String =
     read(pointer, length, exportName).decodeToString()
 
-public fun WasmtimeCallerMemory.writeUtf8(
+fun WasmtimeCallerMemory.writeUtf8(
     pointer: Int,
     value: String,
     exportName: String = "memory",
@@ -386,7 +386,7 @@ public fun WasmtimeCallerMemory.writeUtf8(
     return bytes.size
 }
 
-public fun WasmtimeCallerMemory.readCString(
+fun WasmtimeCallerMemory.readCString(
     pointer: Int,
     maxBytes: Int = 1024 * 1024,
     exportName: String = "memory",
@@ -400,7 +400,7 @@ public fun WasmtimeCallerMemory.readCString(
         },
     ).decodeToString()
 
-public fun WasmtimeMemory.readCString(
+fun WasmtimeMemory.readCString(
     pointer: Int,
     maxBytes: Int = 1024 * 1024,
 ): String =

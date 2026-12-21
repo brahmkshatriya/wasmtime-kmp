@@ -4,12 +4,12 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 
 /** Guest façade over one host-owned resource registered in `WasmtimeHostResourceRegistry`. */
-public class ExtensionHostResource(
-    public val handle: Long,
+class ExtensionHostResource(
+    val handle: Long,
 ) {
     private var released: Boolean = false
 
-    public suspend fun invoke(operation: Int, payload: ByteArray = ByteArray(0)): ByteArray {
+    suspend fun invoke(operation: Int, payload: ByteArray = ByteArray(0)): ByteArray {
         check(!released) { "host resource has been released" }
         val response = ExtensionHttp.request(
             ExtensionHttpRequest(
@@ -29,7 +29,7 @@ public class ExtensionHostResource(
     }
 
     /** Releases the host-side entry. Safe to call repeatedly. */
-    public suspend fun release() {
+    suspend fun release() {
         if (released) return
         val response = ExtensionHttp.request(
             ExtensionHttpRequest(
@@ -52,20 +52,20 @@ public class ExtensionHostResource(
 }
 
 /** Guest façade for a host callback registered with `WasmtimeHostResourceRegistry.registerCallback`. */
-public class ExtensionHostCallback(handle: Long) {
+class ExtensionHostCallback(handle: Long) {
     private val resource = ExtensionHostResource(handle)
 
-    public suspend fun invoke(payload: ByteArray = ByteArray(0)): ByteArray =
+    suspend fun invoke(payload: ByteArray = ByteArray(0)): ByteArray =
         resource.invoke(WasmtimeRemoteResourceOperation.CALL, payload)
 
-    public suspend fun release(): Unit = resource.release()
+    suspend fun release(): Unit = resource.release()
 }
 
 /** Pull-stream façade for a host flow/resource registered with the standard NEXT operation. */
-public class ExtensionHostStream(handle: Long) {
+class ExtensionHostStream(handle: Long) {
     private val resource = ExtensionHostResource(handle)
 
-    public suspend fun next(): ByteArray? {
+    suspend fun next(): ByteArray? {
         val response = resource.invoke(WasmtimeRemoteResourceOperation.NEXT)
         require(response.isNotEmpty()) { "invalid host stream response" }
         return when (response[0].toInt()) {
@@ -79,7 +79,7 @@ public class ExtensionHostStream(handle: Long) {
     }
 
     /** Collection cancellation releases the host resource and cancels its producer. */
-    public fun asFlow(): Flow<ByteArray> = flow {
+    fun asFlow(): Flow<ByteArray> = flow {
         try {
             while (true) {
                 val item = next() ?: break
@@ -90,7 +90,7 @@ public class ExtensionHostStream(handle: Long) {
         }
     }
 
-    public suspend fun release(): Unit = resource.release()
+    suspend fun release(): Unit = resource.release()
 }
 
 private const val HOST_RESOURCE_SERVICE_URL: String = "wasmtime://host-resource"

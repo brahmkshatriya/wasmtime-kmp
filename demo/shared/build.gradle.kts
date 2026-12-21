@@ -9,7 +9,10 @@ kotlin {
 
     android {
         namespace = "dev.brahmkshatriya.wasmtime.demo.shared"
-        compileSdk = libs.versions.compileSdk.get().toInt()
+        compileSdk {
+            val parts = libs.versions.compileSdk.get().split('.').map(String::toInt)
+            version = release(parts[0]) { minorApiLevel = parts[1] }
+        }
         minSdk = 24
     }
 

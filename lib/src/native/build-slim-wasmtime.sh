@@ -8,7 +8,10 @@ upper_ascii() {
 NATIVE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 VERSION="${WASMTIME_VERSION:-51.0.0}"
 RUST_VERSION="${WASMTIME_RUST_VERSION:-1.97.0}"
-COMPILER_OPT_LEVEL="${WASMTIME_COMPILER_OPT_LEVEL:-s}"
+OPT_LEVEL="${WASMTIME_OPT_LEVEL:-s}"
+COMPILER_OPT_LEVEL="${WASMTIME_COMPILER_OPT_LEVEL:-$OPT_LEVEL}"
+PARALLEL_COMPILATION="${WASMTIME_FEATURE_PARALLEL_COMPILATION:-ON}"
+UNWIND_TABLES="${WASMTIME_UNWIND_TABLES:-0}"
 DEPS="$NATIVE_DIR/.deps"
 SOURCE="$DEPS/wasmtime-src-v${VERSION}"
 SOURCE_ARCHIVE="$DEPS/wasmtime-v${VERSION}-src.tar.gz"
@@ -149,6 +152,13 @@ ensure_rust_toolchain() {
 }
 
 prepare_source() {
+    case "$OPT_LEVEL" in
+        3|s|z) ;;
+        *)
+            echo "WASMTIME_OPT_LEVEL must be one of: 3, s, z" >&2
+            exit 2
+            ;;
+    esac
     case "$COMPILER_OPT_LEVEL" in
         3|s|z) ;;
         *)
@@ -183,42 +193,319 @@ prepare_source() {
         tar -xzf "$SOURCE_ARCHIVE" -C "$SOURCE" --strip-components=1
     fi
 
-    # Cranelift is needed only while translating Wasm into native code. Keep
-    # Wasmtime's execution/runtime crates at O3, but size-optimize the compiler
-    # implementation itself. `s` is the default compromise: it preserves most
-    # of the size reduction without the much larger cold-compile penalty seen
-    # with `z`. This does not change the optimization level of generated guest
-    # machine code.
-    python3 - "$SOURCE/Cargo.toml" "$PROFILE_MARKER_BEGIN" "$PROFILE_MARKER_END" "$COMPILER_OPT_LEVEL" <<'PY'
+    # Size-optimize Wasmtime's own host runtime and Cranelift compiler code.
+    # This does not change Cranelift's optimization level for generated guest
+    # Wasm machine code. Also patch upstream feature wiring idempotently so
+    # Pulley, Component Model, and DWARF debug-info transforms are not linked
+    # into compact builds when those features are disabled.
+    python3 - "$SOURCE" "$PROFILE_MARKER_BEGIN" "$PROFILE_MARKER_END" "$OPT_LEVEL" "$COMPILER_OPT_LEVEL" <<'PY'
 from pathlib import Path
 import sys
 
-path = Path(sys.argv[1])
+root = Path(sys.argv[1])
 begin = sys.argv[2]
 end = sys.argv[3]
 opt_level = sys.argv[4]
-text = path.read_text()
+compiler_opt = sys.argv[5]
+
+def patch_once(path: Path, old: str, new: str) -> None:
+    text = path.read_text()
+    if new in text:
+        return
+    if old not in text:
+        raise RuntimeError(f"Expected snippet not found in {path}:\n{old}")
+    path.write_text(text.replace(old, new, 1))
+
+# 1. Root Cargo.toml release profile overrides
+root_toml = root / "Cargo.toml"
+text = root_toml.read_text()
 if begin in text:
     prefix, rest = text.split(begin, 1)
     _, suffix = rest.split(end, 1)
     text = prefix.rstrip() + "\n" + suffix.lstrip("\n")
 
+opt_toml = f'"{opt_level}"' if opt_level in ("s", "z") else opt_level
+copt_toml = f'"{compiler_opt}"' if compiler_opt in ("s", "z") else compiler_opt
 block = f'''\n{begin}
+[profile.release]
+opt-level = {opt_toml}
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "debuginfo"
 [profile.release.package.cranelift-codegen]
-opt-level = "{opt_level}"
+opt-level = {copt_toml}
 [profile.release.package.cranelift-frontend]
-opt-level = "{opt_level}"
+opt-level = {copt_toml}
 [profile.release.package.cranelift-native]
-opt-level = "{opt_level}"
+opt-level = {copt_toml}
 [profile.release.package.cranelift-assembler-x64]
-opt-level = "{opt_level}"
+opt-level = {copt_toml}
 [profile.release.package.wasmtime-internal-cranelift]
-opt-level = "{opt_level}"
+opt-level = {copt_toml}
 [profile.release.package.regalloc2]
-opt-level = "{opt_level}"
+opt-level = {copt_toml}
 {end}
 '''
-path.write_text(text.rstrip() + "\n" + block)
+root_toml.write_text(text.rstrip() + "\n" + block)
+
+# 2. crates/wasmtime/Cargo.toml: gate pulley-interpreter & wasmtime-cranelift/pulley
+#    behind the `pulley` feature, and propagate `component-model` to cranelift.
+wt_toml = root / "crates/wasmtime/Cargo.toml"
+patch_once(
+    wt_toml,
+    "wasmtime-cranelift = { workspace = true, optional = true, features = ['pulley'] }",
+    "wasmtime-cranelift = { workspace = true, optional = true }",
+)
+patch_once(
+    wt_toml,
+    "pulley-interpreter = { workspace = true }\n",
+    "pulley-interpreter = { workspace = true, optional = true }\n",
+)
+patch_once(
+    wt_toml,
+    '''pulley = [
+  # Note that this is intentionally empty. This feature is dynamically activated
+  # in `build.rs` as well when the host platform does not have Cranelift support
+  # for example. That means that dependencies for pulley need to be already
+  # activated anyway.
+]''',
+    '''pulley = [
+  "wasmtime-cranelift?/pulley",
+  "dep:pulley-interpreter",
+  "pulley-interpreter/interp",
+  "pulley-interpreter/std",
+]''',
+)
+patch_once(
+    wt_toml,
+    'component-model = [\n  "wasmtime-environ/component-model",\n',
+    'component-model = [\n  "wasmtime-environ/component-model",\n  "wasmtime-cranelift?/component-model",\n',
+)
+patch_once(
+    wt_toml,
+    '  "dep:windows-sys",\n  "pulley-interpreter/interp",\n  "dep:wasmtime-unwinder",',
+    '  "dep:windows-sys",\n  "dep:wasmtime-unwinder",',
+)
+patch_once(
+    wt_toml,
+    "  'wasmtime-fiber?/std',\n  'pulley-interpreter/std',\n  'addr2line?/std',",
+    "  'wasmtime-fiber?/std',\n  'addr2line?/std',",
+)
+
+# 3. crates/cranelift/Cargo.toml: stop forcing component-model on wasmtime-environ
+#    and add optional debug-dwarf feature.
+cl_toml = root / "crates/cranelift/Cargo.toml"
+patch_once(
+    cl_toml,
+    '  "compile",\n  "component-model",\n  "gc-drc",',
+    '  "compile",\n  "gc-drc",',
+)
+patch_once(
+    cl_toml,
+    'trace-log = ["cranelift-codegen/trace-log"]\n',
+    'trace-log = ["cranelift-codegen/trace-log"]\ncomponent-model = ["wasmtime-environ/component-model"]\ndebug-dwarf = []\n',
+)
+
+# 4. crates/cranelift/build.rs, src/lib.rs, src/alias_region.rs, src/func_environ.rs, src/compiler.rs:
+#    stop forcing faux `component-model` cfg and gate component & DWARF debug transform
+cl_build = root / "crates/cranelift/build.rs"
+patch_once(
+    cl_build,
+    '    faux_feature("threads");\n    faux_feature("wmemcheck");\n    faux_feature("component-model");\n    faux_feature("incremental-cache");\n',
+    '    faux_feature("threads");\n    faux_feature("wmemcheck");\n    faux_feature("incremental-cache");\n',
+)
+
+cl_lib = root / "crates/cranelift/src/lib.rs"
+patch_once(
+    cl_lib,
+    "mod component_sync_call;\nmod debug;\n",
+    'mod component_sync_call;\n#[cfg(feature = "debug-dwarf")]\nmod debug;\n',
+)
+
+cl_alias = root / "crates/cranelift/src/alias_region.rs"
+patch_once(
+    cl_alias,
+    '''    RuntimeDataIndex, StaticModuleIndex, VMOffsets, VmctxArrayIndex as _, WasmCompositeInnerType,
+    component::{
+        ComponentBuiltinFunctionIndex, LoweredIndex, ResourceIndex, RuntimeCallbackIndex,
+        RuntimeComponentInstanceIndex, RuntimeMemoryIndex, RuntimePostReturnIndex,
+        RuntimeReallocIndex, VMComponentOffsets,
+    },
+};''',
+    '''    RuntimeDataIndex, StaticModuleIndex, VMOffsets, VmctxArrayIndex as _, WasmCompositeInnerType,
+};
+#[cfg(feature = "component-model")]
+use wasmtime_environ::component::{
+    ComponentBuiltinFunctionIndex, LoweredIndex, ResourceIndex, RuntimeCallbackIndex,
+    RuntimeComponentInstanceIndex, RuntimeMemoryIndex, RuntimePostReturnIndex,
+    RuntimeReallocIndex, VMComponentOffsets,
+};''',
+)
+patch_once(
+    cl_alias,
+    '''    (@one VMComponentContext $snake:ident static { $($stat:tt)* } dynamic { $($dyn:tt)* }) => {
+        define_vmctx_alias_region_helpers!(
+            @emit VMComponentContext $snake [ VMComponentOffsets<u8> ]
+            static { $($stat)* } dynamic { $($dyn)* }
+        );
+    };''',
+    '''    (@one VMComponentContext $snake:ident static { $($stat:tt)* } dynamic { $($dyn:tt)* }) => {
+        emit_vmcomponent_alias_regions!($snake static { $($stat)* } dynamic { $($dyn)* });
+    };''',
+)
+patch_once(
+    cl_alias,
+    "wasmtime_environ::for_each_vmctx_type!(define_vmctx_alias_region_helpers);\n",
+    '''#[cfg(feature = "component-model")]
+macro_rules! emit_vmcomponent_alias_regions {
+    ($snake:ident static { $($stat:tt)* } dynamic { $($dyn:tt)* }) => {
+        define_vmctx_alias_region_helpers!(
+            @emit VMComponentContext $snake [ VMComponentOffsets<u8> ]
+            static { $($stat)* } dynamic { $($dyn)* }
+        );
+    };
+}
+#[cfg(not(feature = "component-model"))]
+macro_rules! emit_vmcomponent_alias_regions {
+    ($($t:tt)*) => {};
+}
+wasmtime_environ::for_each_vmctx_type!(define_vmctx_alias_region_helpers);
+''',
+)
+patch_once(
+    cl_alias,
+    "impl AliasRegions<VMComponentOffsets<u8>> {\n",
+    '#[cfg(feature = "component-model")]\nimpl AliasRegions<VMComponentOffsets<u8>> {\n',
+)
+
+cl_func_env = root / "crates/cranelift/src/func_environ.rs"
+patch_once(
+    cl_func_env,
+    '''                Some(KnownGlobal::ComponentInstanceFlags(instance)) => self
+                    .alias_regions
+                    .vmcomponent()
+                    .may_leave(instance)
+                    .region(func),''',
+    '''                #[cfg(feature = "component-model")]
+                Some(KnownGlobal::ComponentInstanceFlags(instance)) => self
+                    .alias_regions
+                    .vmcomponent()
+                    .may_leave(instance)
+                    .region(func),''',
+)
+patch_once(
+    cl_func_env,
+    '''            Some(KnownFunc::FuncKey(key @ FuncKey::UnsafeIntrinsic(..))) => key,''',
+    '''            #[cfg(feature = "component-model")]
+            Some(KnownFunc::FuncKey(key @ FuncKey::UnsafeIntrinsic(..))) => key,''',
+)
+patch_once(
+    cl_func_env,
+    '''            Some(KnownFunc::FuncKey(FuncKey::UnsafeIntrinsic(abi, intrinsic))) => {''',
+    '''            #[cfg(feature = "component-model")]
+            Some(KnownFunc::FuncKey(FuncKey::UnsafeIntrinsic(abi, intrinsic))) => {''',
+)
+
+cl_comp = root / "crates/cranelift/src/compiler.rs"
+patch_once(
+    cl_comp,
+    "use crate::debug::DwarfSectionRelocTarget;\n",
+    '#[cfg(feature = "debug-dwarf")]\nuse crate::debug::DwarfSectionRelocTarget;\n',
+)
+patch_once(
+    cl_comp,
+    "pub(crate) mod component;\n",
+    '#[cfg(feature = "component-model")]\npub(crate) mod component;\n',
+)
+patch_once(
+    cl_comp,
+    '''            FuncKey::ResourceDropTrampoline => {''',
+    '''            #[cfg(feature = "component-model")]
+            FuncKey::ResourceDropTrampoline => {''',
+)
+patch_once(
+    cl_comp,
+    '''            FuncKey::ComponentTrampoline(..) | FuncKey::UnsafeIntrinsic(..) => {''',
+    '''            #[cfg(feature = "component-model")]
+            FuncKey::ComponentTrampoline(..) | FuncKey::UnsafeIntrinsic(..) => {''',
+)
+patch_once(
+    cl_comp,
+    '''                    FuncKey::UnsafeIntrinsic(..) => true,''',
+    '''                    #[cfg(feature = "component-model")]
+                    FuncKey::UnsafeIntrinsic(..) => true,''',
+)
+patch_once(
+    cl_comp,
+    '''                    FuncKey::UnsafeIntrinsic(..) => {}''',
+    '''                    #[cfg(feature = "component-model")]
+                    FuncKey::UnsafeIntrinsic(..) => {}''',
+)
+patch_once(
+    cl_comp,
+    "    fn component_compiler(&self) -> &dyn wasmtime_environ::component::ComponentCompiler {\n        self\n    }\n",
+    '    #[cfg(feature = "component-model")]\n    fn component_compiler(&self) -> &dyn wasmtime_environ::component::ComponentCompiler {\n        self\n    }\n',
+)
+patch_once(
+    cl_comp,
+    '''    fn append_dwarf<'a>(
+        &self,
+        obj: &mut Object<'_>,
+        translations: &'a PrimaryMap<StaticModuleIndex, ModuleTranslation<'a>>,
+        get_func: &'a dyn Fn(
+            StaticModuleIndex,
+            DefinedFuncIndex,
+        ) -> (Option<SymbolId>, &'a (dyn Any + Send + Sync)),
+        dwarf_package_bytes: Option<&'a [u8]>,
+        tunables: &'a Tunables,
+    ) -> Result<()> {
+        log::trace!("appending DWARF debug info");''',
+    '''    fn append_dwarf<'a>(
+        &self,
+        obj: &mut Object<'_>,
+        translations: &'a PrimaryMap<StaticModuleIndex, ModuleTranslation<'a>>,
+        get_func: &'a dyn Fn(
+            StaticModuleIndex,
+            DefinedFuncIndex,
+        ) -> (Option<SymbolId>, &'a (dyn Any + Send + Sync)),
+        dwarf_package_bytes: Option<&'a [u8]>,
+        tunables: &'a Tunables,
+    ) -> Result<()> {
+        #[cfg(not(feature = "debug-dwarf"))]
+        {
+            let _ = (obj, translations, get_func, dwarf_package_bytes, tunables);
+            return Ok(());
+        }
+        #[cfg(feature = "debug-dwarf")]
+        {
+        log::trace!("appending DWARF debug info");''',
+)
+patch_once(
+    cl_comp,
+    '''        Ok(())
+    }
+
+    fn create_systemv_cie''',
+    '''        Ok(())
+        }
+    }
+
+    fn create_systemv_cie''',
+)
+
+# 5. crates/wasmtime/src/compile.rs: gate component FuncKey arms when component-model is off
+wt_compile = root / "crates/wasmtime/src/compile.rs"
+patch_once(
+    wt_compile,
+    "        FuncKey::UnsafeIntrinsic(..) => true,\n",
+    '        #[cfg(feature = "component-model")]\n        FuncKey::UnsafeIntrinsic(..) => true,\n',
+)
+patch_once(
+    wt_compile,
+    "        FuncKey::ComponentTrampoline(..) | FuncKey::ResourceDropTrampoline => false,\n",
+    '        #[cfg(feature = "component-model")]\n        FuncKey::ComponentTrampoline(..) | FuncKey::ResourceDropTrampoline => false,\n',
+)
 PY
 }
 
@@ -273,7 +560,7 @@ build_target() {
     local stamp="$out/build.stamp"
     local script_hash
     script_hash="$(file_sha256 "$0")"
-    local fingerprint="wasmtime=${VERSION};rust=${RUST_VERSION};compiler_opt=${COMPILER_OPT_LEVEL};target=${rust_target};script=${script_hash}"
+    local fingerprint="wasmtime=${VERSION};rust=${RUST_VERSION};opt=${OPT_LEVEL};compiler_opt=${COMPILER_OPT_LEVEL};parallel=${PARALLEL_COMPILATION};unwind=${UNWIND_TABLES};target=${rust_target};script=${script_hash}"
 
     if [[ "${WASMTIME_REBUILD_SLIM:-0}" != "1" && -f "$archive" && -f "$stamp" ]] \
         && [[ "$(cat "$stamp")" == "$fingerprint" ]]; then
@@ -287,11 +574,21 @@ build_target() {
 
     export CARGO_TARGET_DIR="$cargo_target"
     export PATH="$DEPS/toolchains:$PATH"
-    # These settings optimize the host runtime while retaining Cranelift's
-    # normal optimized guest-code generation. LTO only affects Wasmtime itself.
+    # These settings size-optimize the host runtime while retaining Cranelift's
+    # normal optimized guest-code generation. LTO and opt-level only affect
+    # Wasmtime's own code.
     export CARGO_PROFILE_RELEASE_LTO=fat
     export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
-    export CARGO_PROFILE_RELEASE_OPT_LEVEL=3
+    export CARGO_PROFILE_RELEASE_OPT_LEVEL="$OPT_LEVEL"
+    export CARGO_PROFILE_RELEASE_PANIC=abort
+    export CARGO_PROFILE_RELEASE_STRIP=debuginfo
+    local target_rustflags="${RUSTFLAGS:-}"
+    if [[ "$UNWIND_TABLES" != "1" ]]; then
+        target_rustflags="${target_rustflags:+$target_rustflags }-C force-unwind-tables=no"
+    fi
+    if [[ -n "$target_rustflags" ]]; then
+        export RUSTFLAGS="$target_rustflags"
+    fi
 
     if [[ -n "$target_cc" ]]; then
         if [[ "$target_cc" == */* ]]; then
@@ -331,7 +628,7 @@ build_target() {
         -DWASMTIME_FEATURE_GC=ON \
         -DWASMTIME_FEATURE_GC_DRC=ON \
         -DWASMTIME_FEATURE_THREADS=OFF \
-        -DWASMTIME_FEATURE_PARALLEL_COMPILATION=ON \
+        -DWASMTIME_FEATURE_PARALLEL_COMPILATION="$PARALLEL_COMPILATION" \
         -DWASMTIME_FEATURE_DISABLE_LOGGING=ON \
         ${WASMTIME_TARGET_CMAKE_ARGS:-}
 

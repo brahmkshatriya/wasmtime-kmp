@@ -1,4 +1,4 @@
-@file:OptIn(kotlin.wasm.unsafe.UnsafeWasmMemoryApi::class, kotlin.wasm.ExperimentalWasmInterop::class)
+@file:OptIn(UnsafeWasmMemoryApi::class, ExperimentalWasmInterop::class)
 
 package dev.brahmkshatriya.wasmtime.benchmark
 
@@ -16,9 +16,11 @@ import kotlinx.io.buffered
 import kotlinx.io.files.Path
 import kotlinx.io.files.SystemFileSystem
 import kotlinx.io.readByteArray
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.wasm.ExperimentalWasmInterop
 import kotlin.wasm.WasmExport
 import kotlin.wasm.WasmImport
+import kotlin.wasm.unsafe.UnsafeWasmMemoryApi
 import kotlin.wasm.unsafe.withScopedMemoryAllocator
 
 private const val OP_YIELD = 1
@@ -66,7 +68,7 @@ private val asyncCall = WasmtimeExtensionCall { _: Int, _: ByteArray ->
             asyncCount
         }
         OP_DELAY -> {
-            repeat(asyncCount) { delay(1) }
+            repeat(asyncCount) { delay(1.milliseconds) }
             asyncCount
         }
         OP_NETWORK_SMALL, OP_NETWORK_LARGE, OP_MOCK_SMALL, OP_MOCK_LARGE -> {
@@ -149,15 +151,19 @@ fun benchAsyncStart(kind: Int, count: Int): Int {
     return asyncCall.start(0)
 }
 
+@Suppress("unused")
 @WasmExport("bench_async_poll")
 fun benchAsyncPoll(elapsedMillis: Int, unused: Int): Int = asyncCall.poll(elapsedMillis)
 
+@Suppress("unused")
 @WasmExport("bench_async_next_wake")
 fun benchAsyncNextWake(unused1: Int, unused2: Int): Int = asyncCall.nextWakeMillis()
 
+@Suppress("unused")
 @WasmExport("bench_async_cancel")
 fun benchAsyncCancel(unused1: Int, unused2: Int): Int = asyncCall.cancel()
 
+@Suppress("unused")
 @WasmExport("bench_async_result")
 fun benchAsyncResult(unused1: Int, unused2: Int): Int = asyncResult
 
@@ -195,12 +201,14 @@ private fun repeatRawMock(count: Int, size: Int): Int {
     return total
 }
 
+@Suppress("SameParameterValue")
 @WasmImport("ktor_wasi", "request_create")
 private external fun rawRequestCreate(metadataLength: Int, bodyLength: Int): Int
 
 @WasmImport("ktor_wasi", "request_metadata_copy")
 private external fun rawRequestMetadataCopy(request: Int, pointer: Int, length: Int): Int
 
+@Suppress("SameParameterValue")
 @WasmImport("ktor_wasi", "request_body_copy")
 private external fun rawRequestBodyCopy(request: Int, pointer: Int, length: Int): Int
 

@@ -256,9 +256,13 @@ build_android_abi() {
     fi
 
     mkdir -p "$out"
-    "$cc" -std=c11 -O2 -fPIC -shared \
+    "$cc" -std=c11 -Os -fPIC -shared -fvisibility=hidden \
+        -ffunction-sections -fdata-sections \
+        -fno-unwind-tables -fno-asynchronous-unwind-tables \
         -I"$dep/include" -I"$NATIVE_DIR" \
         "$NATIVE_DIR/wasmtime_kmp.c" "$NATIVE_DIR/wasi_lite.c" "$archive" \
+        -Wl,--exclude-libs,ALL -Wl,--version-script="$NATIVE_DIR/wasmtime_kmp_jni.map" \
+        -Wl,-T,"$NATIVE_DIR/wasmtime_kmp_no_eh.lds" -Wl,--no-eh-frame-hdr \
         -Wl,--gc-sections -Wl,--icf=all -Wl,-z,max-page-size=16384 \
         -ldl -lm -llog \
         -o "$out/libwasmtime_kmp.so"
@@ -287,10 +291,14 @@ build_jvm_linux() {
     fi
 
     mkdir -p "$out"
-    "$cc" -std=c11 -O2 -fPIC -shared -DWASMTIME_KMP_JNI \
+    "$cc" -std=c11 -Os -fPIC -shared -fvisibility=hidden \
+        -ffunction-sections -fdata-sections \
+        -fno-unwind-tables -fno-asynchronous-unwind-tables -DWASMTIME_KMP_JNI \
         -I"$dep/include" -I"$NATIVE_DIR" \
         -I"$java_home/include" -I"$java_home/include/linux" \
         "$NATIVE_DIR/wasmtime_kmp.c" "$NATIVE_DIR/wasi_lite.c" "$archive" \
+        -Wl,--exclude-libs,ALL -Wl,--version-script="$NATIVE_DIR/wasmtime_kmp_jni.map" \
+        -Wl,-T,"$NATIVE_DIR/wasmtime_kmp_no_eh.lds" -Wl,--no-eh-frame-hdr \
         "${linker_flags[@]}" \
         -lpthread -ldl -lm \
         -o "$out/libwasmtime_kmp.so"

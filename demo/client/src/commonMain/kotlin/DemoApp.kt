@@ -17,6 +17,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.CancellationException
 
 @Composable
 fun DemoApp(storageRoot: String) {
@@ -25,15 +26,15 @@ fun DemoApp(storageRoot: String) {
 
     LaunchedEffect(selected, storageRoot) {
         state = UiState.Loading
-        state = runCatching { loadHomePreview(selected, storageRoot) }
-            .fold(
-                onSuccess = { UiState.Success(it) },
-                onFailure = {
-                    val message = it.message ?: it::class.simpleName ?: "unknown error"
-                    println("${selected.name} failed: $message")
-                    UiState.Error(message)
-                },
-            )
+        state = try {
+            UiState.Success(loadHomePreview(selected, storageRoot))
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Throwable) {
+            val message = failure.message ?: failure::class.simpleName ?: "unknown error"
+            println("${selected.name} failed: $message")
+            UiState.Error(message)
+        }
     }
 
     MaterialTheme {
@@ -48,32 +49,46 @@ fun DemoApp(storageRoot: String) {
                         "Feed paging stays in the guest as a persistent resource; settings/messages are injected by the host."
                 )
 
-                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    demoPlugins.forEach { plugin ->
-                        Button(onClick = { selected = plugin }) {
-                            Text(plugin.name)
-                        }
-                    }
-                }
-
-                when (val value = state) {
-                    UiState.Loading -> Text("Loading ${selected.name}…")
-                    is UiState.Error -> Text("Extension failed: ${value.message}")
-                    is UiState.Success -> {
-                        val home = value.value
-                        Text(home.metadataName, style = MaterialTheme.typography.headlineSmall)
-                        Text(home.description)
-                        home.messages.lastOrNull()?.let { Text("MessageFlow: ${it.text}") }
-                        home.shelves.forEach { shelf ->
-                            Text(shelf.title, style = MaterialTheme.typography.titleMedium)
-                            shelf.subtitle?.let { Text(it) }
-                            shelf.tracks.forEach { track ->
-                                Text("• ${track.title} — ${track.artist}")
-                            }
-                        }
-                    }
-                }
+                PluginSelectorRow(onSelect = { selected = it })
+                DemoStateContent(selected = selected, state = state)
             }
+        }
+    }
+}
+
+@Composable
+private fun PluginSelectorRow(onSelect: (DemoPlugin) -> Unit) {
+    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        demoPlugins.forEach { plugin ->
+            Button(onClick = { onSelect(plugin) }) {
+                Text(plugin.name)
+            }
+        }
+    }
+}
+
+@Composable
+private fun DemoStateContent(
+    selected: DemoPlugin,
+    state: UiState,
+) {
+    when (state) {
+        UiState.Loading -> Text("Loading ${selected.name}…")
+        is UiState.Error -> Text("Extension failed: ${state.message}")
+        is UiState.Success -> LoadedHomeContent(state.value)
+    }
+}
+
+@Composable
+private fun LoadedHomeContent(home: LoadedHome) {
+    Text(home.metadataName, style = MaterialTheme.typography.headlineSmall)
+    Text(home.description)
+    home.messages.lastOrNull()?.let { Text("MessageFlow: ${it.text}") }
+    home.shelves.forEach { shelf ->
+        Text(shelf.title, style = MaterialTheme.typography.titleMedium)
+        shelf.subtitle?.let { Text(it) }
+        shelf.tracks.forEach { track ->
+            Text("• ${track.title} — ${track.artist}")
         }
     }
 }

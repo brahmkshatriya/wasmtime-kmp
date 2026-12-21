@@ -25,7 +25,7 @@ internal enum class GuestOperation(val code: Int) {
     GENERIC_LARGE(17),
 }
 
-internal class WasmBenchmarkGuest(private val instance: WasmtimeInstance) {
+internal class WasmBenchmarkGuest(instance: WasmtimeInstance) {
     private val computeFunction = instance.functionI32("bench_compute")
     private val fileFunction = instance.functionI32("bench_file")
     private val asyncStart = instance.functionI32("bench_async_start")
@@ -34,16 +34,16 @@ internal class WasmBenchmarkGuest(private val instance: WasmtimeInstance) {
     private val asyncCancel = instance.functionI32("bench_async_cancel")
     private val asyncResult = instance.functionI32("bench_async_result")
 
-    fun compute(iterations: Int, seed: Int): Int = computeFunction(iterations, seed)
+    fun compute(iterations: Int, seed: Int): Int = computeFunction.invoke(iterations, seed)
 
-    fun file(iterations: Int, byteCount: Int): Int = fileFunction(iterations, byteCount)
+    fun file(iterations: Int, byteCount: Int): Int = fileFunction.invoke(iterations, byteCount)
 
     suspend fun run(operation: GuestOperation, count: Int = 1): Int {
         var state = asyncStart.invokeAsync(operation.code, count)
         var lastPoll = TimeSource.Monotonic.markNow()
         try {
             while (state == PENDING) {
-                when (val wake = asyncNextWake(0, 0)) {
+                when (val wake = asyncNextWake.invoke(0, 0)) {
                     0 -> yield()
                     in 1..Int.MAX_VALUE -> delay(wake.toLong())
                     else -> yield()
@@ -57,9 +57,9 @@ internal class WasmBenchmarkGuest(private val instance: WasmtimeInstance) {
             }
 
             check(state == SUCCESS) { "guest async benchmark failed with state $state" }
-            return asyncResult(0, 0)
+            return asyncResult.invoke(0, 0)
         } finally {
-            if (state == PENDING) asyncCancel(0, 0)
+            if (state == PENDING) asyncCancel.invoke(0, 0)
         }
     }
 

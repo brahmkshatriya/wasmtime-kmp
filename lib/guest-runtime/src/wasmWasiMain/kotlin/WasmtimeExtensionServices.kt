@@ -13,33 +13,33 @@ import kotlin.wasm.unsafe.UnsafeWasmMemoryApi
 import kotlin.wasm.unsafe.withScopedMemoryAllocator
 
 /** Optional lifecycle implemented by extension entry objects. */
-public interface WasmtimeExtensionLifecycle {
-    public suspend fun onLoad(): Unit = Unit
-    public suspend fun onUnload(): Unit = Unit
+interface WasmtimeExtensionLifecycle {
+    suspend fun onLoad(): Unit = Unit
+    suspend fun onUnload(): Unit = Unit
 }
 
 /** Standard guest-visible storage namespace. Hosts may mount any or all of these directories. */
-public object ExtensionStorage {
-    public const val ROOT: String = "/extension"
-    public const val PERSISTENT: String = "/extension/persistent"
-    public const val CACHE: String = "/extension/cache"
-    public const val TEMPORARY: String = "/extension/temporary"
+object ExtensionStorage {
+    const val ROOT: String = "/extension"
+    const val PERSISTENT: String = "/extension/persistent"
+    const val CACHE: String = "/extension/cache"
+    const val TEMPORARY: String = "/extension/temporary"
 
     /** Creates the standard namespaced directories in the host-provided extension mount. */
-    public fun prepare() {
+    fun prepare() {
         SystemFileSystem.createDirectories(Path(PERSISTENT), mustCreate = false)
         SystemFileSystem.createDirectories(Path(CACHE), mustCreate = false)
         SystemFileSystem.createDirectories(Path(TEMPORARY), mustCreate = false)
     }
 
     /** Resolves a relative persistent-data path and rejects attempts to escape the namespace. */
-    public fun persistentPath(relative: String): Path = scopedPath(PERSISTENT, relative)
+    fun persistentPath(relative: String): Path = scopedPath(PERSISTENT, relative)
 
     /** Resolves a relative cache path and rejects attempts to escape the namespace. */
-    public fun cachePath(relative: String): Path = scopedPath(CACHE, relative)
+    fun cachePath(relative: String): Path = scopedPath(CACHE, relative)
 
     /** Resolves a relative temporary-data path and rejects attempts to escape the namespace. */
-    public fun temporaryPath(relative: String): Path = scopedPath(TEMPORARY, relative)
+    fun temporaryPath(relative: String): Path = scopedPath(TEMPORARY, relative)
 
     private fun scopedPath(root: String, relative: String): Path {
         require(relative.isNotBlank()) { "storage path must not be blank" }
@@ -50,11 +50,11 @@ public object ExtensionStorage {
 }
 
 /** Guest logger routed to the host's `WasmtimeExtensionLogger` capability. */
-public object ExtensionLog {
-    public suspend fun debug(message: String): Unit = write("Debug", message)
-    public suspend fun info(message: String): Unit = write("Info", message)
-    public suspend fun warn(message: String): Unit = write("Warning", message)
-    public suspend fun error(message: String): Unit = write("Error", message)
+object ExtensionLog {
+    suspend fun debug(message: String): Unit = write("Debug", message)
+    suspend fun info(message: String): Unit = write("Info", message)
+    suspend fun warn(message: String): Unit = write("Warning", message)
+    suspend fun error(message: String): Unit = write("Error", message)
 
     private suspend fun write(level: String, message: String) {
         val response = ExtensionHttp.request(
@@ -71,19 +71,19 @@ public object ExtensionLog {
     }
 }
 
-public data class ExtensionHttpHeader(
-    public val name: String,
-    public val value: String,
+data class ExtensionHttpHeader(
+    val name: String,
+    val value: String,
 )
 
-public data class ExtensionHttpRequest(
-    public val method: String,
-    public val url: String,
-    public val headers: List<ExtensionHttpHeader> = emptyList(),
-    public val body: ByteArray = ByteArray(0),
+data class ExtensionHttpRequest(
+    val method: String,
+    val url: String,
+    val headers: List<ExtensionHttpHeader> = emptyList(),
+    val body: ByteArray = ByteArray(0),
 ) {
     /** Requests a host-owned credential by logical name without receiving the secret itself. */
-    public fun withCredential(name: String): ExtensionHttpRequest = copy(
+    fun withCredential(name: String): ExtensionHttpRequest = copy(
         headers = headers + ExtensionHttpHeader(CREDENTIAL_HEADER, name),
     )
 
@@ -104,17 +104,17 @@ public data class ExtensionHttpRequest(
         return result
     }
 
-    public companion object {
-        public const val CREDENTIAL_HEADER: String = "X-Wasmtime-Credential"
+    companion object {
+        const val CREDENTIAL_HEADER: String = "X-Wasmtime-Credential"
     }
 }
 
-public data class ExtensionHttpResponse(
-    public val statusCode: Int,
-    public val headers: List<ExtensionHttpHeader>,
-    public val body: ByteArray,
+data class ExtensionHttpResponse(
+    val statusCode: Int,
+    val headers: List<ExtensionHttpHeader>,
+    val body: ByteArray,
 ) {
-    public fun bodyAsText(): String = body.decodeToString()
+    fun bodyAsText(): String = body.decodeToString()
 
     override fun equals(other: Any?): Boolean =
         this === other || (
@@ -133,8 +133,8 @@ public data class ExtensionHttpResponse(
 }
 
 /** First-class HTTP client backed by the host's `ktor_wasi` capability imports. */
-public object ExtensionHttp {
-    public suspend fun get(
+object ExtensionHttp {
+    suspend fun get(
         url: String,
         headers: List<ExtensionHttpHeader> = emptyList(),
         credential: String? = null,
@@ -144,7 +144,7 @@ public object ExtensionHttp {
         }
     )
 
-    public suspend fun request(request: ExtensionHttpRequest): ExtensionHttpResponse {
+    suspend fun request(request: ExtensionHttpRequest): ExtensionHttpResponse {
         require(request.method.isNotBlank()) { "HTTP method must not be blank" }
         require(request.url.isNotBlank()) { "HTTP URL must not be blank" }
         val metadata = encodeMetadata(
@@ -196,13 +196,13 @@ public object ExtensionHttp {
 }
 
 /** Pull-based stream opened from a host-provided named resource. */
-public class ExtensionResourceStream internal constructor(
+class ExtensionResourceStream internal constructor(
     private val handle: Int,
 ) {
     private var closed: Boolean = false
 
     /** Returns the next chunk, or `null` at end-of-stream. */
-    public suspend fun read(maxBytes: Int = 64 * 1024): ByteArray? {
+    suspend fun read(maxBytes: Int = 64 * 1024): ByteArray? {
         check(!closed) { "resource stream is closed" }
         require(maxBytes > 0) { "maxBytes must be positive" }
         val response = ExtensionHttp.request(
@@ -223,7 +223,7 @@ public class ExtensionResourceStream internal constructor(
     }
 
     /** Releases the host resource handle. Safe to call more than once. */
-    public suspend fun close() {
+    suspend fun close() {
         if (closed) return
         closed = true
         val response = ExtensionHttp.request(
@@ -240,8 +240,8 @@ public class ExtensionResourceStream internal constructor(
 }
 
 /** First-class access to host-provided named byte streams. */
-public object ExtensionResources {
-    public suspend fun open(name: String): ExtensionResourceStream {
+object ExtensionResources {
+    suspend fun open(name: String): ExtensionResourceStream {
         require(name.isNotBlank()) { "resource name must not be blank" }
         val response = ExtensionHttp.request(
             ExtensionHttpRequest(

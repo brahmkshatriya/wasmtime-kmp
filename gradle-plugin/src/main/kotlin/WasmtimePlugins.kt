@@ -15,11 +15,14 @@ import org.gradle.api.attributes.java.TargetJvmEnvironment
 import org.gradle.api.file.ConfigurableFileCollection
 import org.gradle.api.model.ObjectFactory
 import org.gradle.api.plugins.ExtensionAware
+import org.gradle.api.provider.ListProperty
 import org.gradle.api.provider.Property
 import org.gradle.api.provider.Provider
 import org.gradle.api.file.RegularFile
+import org.gradle.api.tasks.Sync
 import org.gradle.api.tasks.TaskProvider
 import org.gradle.api.Task
+import org.gradle.language.jvm.tasks.ProcessResources
 import org.gradle.kotlin.dsl.dependencies
 import org.gradle.kotlin.dsl.getByType
 import org.gradle.kotlin.dsl.named
@@ -27,6 +30,7 @@ import org.gradle.kotlin.dsl.register
 import org.jetbrains.kotlin.gradle.ExperimentalWasmDsl
 import org.jetbrains.kotlin.gradle.dsl.KotlinMultiplatformExtension
 import org.jetbrains.kotlin.gradle.plugin.KotlinPlatformType
+import java.security.MessageDigest
 import javax.inject.Inject
 
 private val SDK_VERSION: String =
@@ -37,6 +41,7 @@ private const val SERIALIZATION_CBOR_COORDINATE: String =
     "org.jetbrains.kotlinx:kotlinx-serialization-cbor:1.13.0"
 private val WASMTIME_ARTIFACT_ATTRIBUTE: Attribute<String> =
     Attribute.of("dev.brahmkshatriya.wasmtime.artifact", String::class.java)
+private const val WASMTIME_RUNTIME_CATEGORY: String = "wasmtime-runtime-bundle"
 
 /**
  * Named dependency set shared between the host runtime and one or more extensions.
@@ -60,7 +65,7 @@ public open class WasmtimeDependencySet internal constructor(
 
     override fun getName(): String = setName
 
-    /** Adds any Gradle dependency notation accepted by [org.gradle.api.artifacts.dsl.DependencyHandler.add]. */
+    /** Adds any Gradle dependency notation accepted by `org.gradle.api.artifacts.dsl.DependencyHandler.add`. */
     public fun add(dependency: Any) {
         values += dependency
         subscribers.forEach { it(dependency) }
@@ -79,6 +84,7 @@ public open class WasmtimeDependencySet internal constructor(
  * time and the host's generated runtime bundle.
  */
 public open class WasmtimeSettings @Inject constructor(
+    @Suppress("unused")
     private val project: Project,
     objects: ObjectFactory,
 ) {
@@ -152,7 +158,7 @@ public open class WasmtimeExtensionSettings internal constructor(
     public val apiVersion: Property<Int> = objects.property(Int::class.java)
 
     /** Declared extension capabilities such as `Http`, `PersistentStorage`, `Streaming`, or `HostResources`. */
-    public val capabilities: org.gradle.api.provider.ListProperty<String> = objects.listProperty(String::class.java)
+    public val capabilities: ListProperty<String> = objects.listProperty(String::class.java)
 
     /** Fully-qualified guest object/class that implements [contractInterface]. */
     public val implementationClass: Property<String> = objects.property(String::class.java)
@@ -183,6 +189,7 @@ public open class WasmtimeExtensionSettings internal constructor(
      *
      * This is intended for code generators used by an extension; ordinary source directories need no registration.
      */
+    @Suppress("unused")
     public fun generatedSource(directory: Any, builtBy: Any) {
         generatedSourceDirectories.from(directory)
         generatedSourceDirectories.builtBy(builtBy)
@@ -208,6 +215,10 @@ public open class WasmtimeHostSettings internal constructor(
     private val extensions = WasmtimeDependencyCollector(project, extensionConfiguration, settings)
     private var bundlingEnabled: Boolean = false
     private var bundlingCallback: (() -> Unit)? = null
+    private val composeRuntimeTargets = mutableListOf<Pair<Any?, String>>()
+    private var composeRuntimeCallback: ((Any?, String) -> Unit)? = null
+    private val jvmRuntimeTargets = mutableListOf<Pair<Any?, String>>()
+    private var jvmRuntimeCallback: ((Any?, String) -> Unit)? = null
 
     /**
      * Adds Wasm/WASI libraries that the host should build into its shared runtime bundle.
@@ -216,6 +227,58 @@ public open class WasmtimeHostSettings internal constructor(
      */
     public fun runtimeDependencies(configure: Action<in WasmtimeDependencyCollector>) {
         configure.execute(runtime)
+    }
+
+    /**
+     * Bundles this project's built Wasmtime runtime (`buildWasmtimeRuntime`) into Compose Multiplatform
+     * `commonMain` resources at [resourcePath] (merged with `src/commonMain/composeResources`).
+     *
+     * Skips wiring Compose resource generation during IDE Gradle sync so opening or syncing the project
+     * does not rebuild the Wasmtime runtime bundle.
+     */
+    @Suppress("unused")
+    public fun bundleComposeRuntime(resourcePath: String = "files/wasmtime/runtime") {
+        addComposeRuntime(null, resourcePath)
+    }
+
+    /**
+     * Bundles another host project's Wasmtime runtime into Compose Multiplatform `commonMain` resources
+     * at [resourcePath] (merged with `src/commonMain/composeResources`).
+     *
+     * Skips wiring Compose resource generation during IDE Gradle sync so opening or syncing the project
+     * does not rebuild the Wasmtime runtime bundle.
+     */
+    @Suppress("unused")
+    public fun bundleComposeRuntime(hostProject: Any, resourcePath: String = "files/wasmtime/runtime") {
+        addComposeRuntime(hostProject, resourcePath)
+    }
+
+    /**
+     * Bundles this project's built Wasmtime runtime (`buildWasmtimeRuntime`) into JVM resources
+     * (`jvmProcessResources` / `processResources`) at [resourcePath].
+     */
+    @Suppress("unused")
+    public fun bundleJvmRuntime(resourcePath: String = "wasmtime/runtime") {
+        addJvmRuntime(null, resourcePath)
+    }
+
+    /**
+     * Bundles another host project's Wasmtime runtime into JVM resources
+     * (`jvmProcessResources` / `processResources`) at [resourcePath].
+     */
+    @Suppress("unused")
+    public fun bundleJvmRuntime(hostProject: Any, resourcePath: String = "wasmtime/runtime") {
+        addJvmRuntime(hostProject, resourcePath)
+    }
+
+    private fun addComposeRuntime(hostProject: Any?, resourcePath: String) {
+        composeRuntimeTargets += hostProject to resourcePath
+        composeRuntimeCallback?.invoke(hostProject, resourcePath)
+    }
+
+    private fun addJvmRuntime(hostProject: Any?, resourcePath: String) {
+        jvmRuntimeTargets += hostProject to resourcePath
+        jvmRuntimeCallback?.invoke(hostProject, resourcePath)
     }
 
     /**
@@ -245,6 +308,27 @@ public open class WasmtimeHostSettings internal constructor(
         bundlingCallback = callback
         if (bundlingEnabled) callback()
     }
+
+    internal fun onComposeRuntimeBundled(callback: (Any?, String) -> Unit) {
+        composeRuntimeCallback = callback
+        composeRuntimeTargets.forEach { callback(it.first, it.second) }
+    }
+
+    internal fun onJvmRuntimeBundled(callback: (Any?, String) -> Unit) {
+        jvmRuntimeCallback = callback
+        jvmRuntimeTargets.forEach { callback(it.first, it.second) }
+    }
+}
+
+private fun Project.isIdeGradleSync(): Boolean {
+    if (providers.systemProperty("idea.sync.active").map(String::toBoolean).orElse(false).get()) {
+        return true
+    }
+    val requested = gradle.startParameter.taskNames
+    return requested.isNotEmpty() && requested.all { taskName ->
+        val simpleName = taskName.substringAfterLast(':')
+        simpleName == "prepareKotlinIdeaImport" || simpleName == "prepareKotlinBuildScriptModel"
+    }
 }
 
 private fun Project.wasmtimeSettings(): WasmtimeSettings =
@@ -272,7 +356,7 @@ private data class TypePrunerRegistration(
 )
 
 private fun computeBundledPrunerRevision(): String {
-    val digest = java.security.MessageDigest.getInstance("SHA-256")
+    val digest = MessageDigest.getInstance("SHA-256")
     for (resource in listOf("/wasm-type-pruner/main.rs", "/wasm-type-pruner/Cargo.lock")) {
         WasmtimeExtensionPlugin::class.java.getResourceAsStream(resource)?.use { input ->
             digest.update(input.readBytes())
@@ -475,23 +559,8 @@ class WasmtimeHostPlugin : Plugin<Project> {
         )
         dependencies.add(runtime.name, guestRuntimeDependency())
 
-        val generatedProxy = tasks.register<GenerateWasmtimeHostProxyTask>(
-            "generateWasmtimeHostProxy"
-        ) {
-            apiKlibs.from(runtimeClasspath)
-            toolClasspath.from(contractTool)
-            contractInterface.set(hostSettings.contractInterface)
-            outputDirectory.convention(layout.buildDirectory.dir("generated/wasmtimeHost/kotlin"))
-        }
-        pluginManager.withPlugin("org.jetbrains.kotlin.multiplatform") {
-            dependencies.add("commonMainImplementation", SERIALIZATION_CBOR_COORDINATE)
-            extensions.getByType<KotlinMultiplatformExtension>()
-                .sourceSets.named("commonMain") {
-                    kotlin.srcDir(generatedProxy.flatMap { it.outputDirectory })
-                }
-            tasks.matching { it.name.startsWith("compileKotlin") }.configureEach {
-                dependsOn(generatedProxy)
-            }
+        afterEvaluate {
+            configureHostProxyGeneration(this, hostSettings, runtimeClasspath, contractTool)
         }
 
         val compiler = configurations.create("wasmtimeRuntimeCompiler") {
@@ -512,6 +581,102 @@ class WasmtimeHostPlugin : Plugin<Project> {
             compilerClasspath.from(compiler)
             typePruner.convention(pruner.output)
             outputDirectory.convention(layout.buildDirectory.dir("wasmtime/runtime"))
+        }
+
+        val runtimeElements = configurations.create("wasmtimeRuntimeElements") {
+            isCanBeConsumed = true
+            isCanBeResolved = false
+            description = "Built Wasmtime host runtime bundle consumed by packaging/UI projects."
+            attributes {
+                attribute(Category.CATEGORY_ATTRIBUTE, objects.named(WASMTIME_RUNTIME_CATEGORY))
+                attribute(WASMTIME_ARTIFACT_ATTRIBUTE, "runtime-bundle")
+            }
+        }
+        artifacts.add(
+            runtimeElements.name,
+            layout.buildDirectory.dir("wasmtime/runtime"),
+        ) {
+            builtBy(runtimeBundle)
+            type = "directory"
+        }
+
+        var externalRuntimeCount = 0
+        fun resolveExternalRuntime(hostProject: Any): Configuration {
+            val configName = if (externalRuntimeCount == 0) {
+                "wasmtimeExternalRuntime"
+            } else {
+                "wasmtimeExternalRuntime$externalRuntimeCount"
+            }
+            externalRuntimeCount++
+            return configurations.create(configName) {
+                isCanBeConsumed = false
+                isCanBeResolved = true
+                description = "Resolved Wasmtime host runtime bundle from another project."
+                attributes {
+                    attribute(Category.CATEGORY_ATTRIBUTE, objects.named(WASMTIME_RUNTIME_CATEGORY))
+                    attribute(WASMTIME_ARTIFACT_ATTRIBUTE, "runtime-bundle")
+                }
+            }.also { config ->
+                dependencies.add(config.name, hostProject)
+            }
+        }
+
+        var composeMergeTask: TaskProvider<Sync>? = null
+        fun ensureComposeMergeTask(): TaskProvider<Sync> {
+            composeMergeTask?.let { return it }
+            val mergeTask = tasks.register<Sync>("mergeWasmtimeComposeResources") {
+                group = "wasmtime"
+                description = "Merges commonMain Compose resources with Wasmtime runtime and extension bundles."
+                from(layout.projectDirectory.dir("src/commonMain/composeResources"))
+                into(layout.buildDirectory.dir("generated/wasmtimeComposeResources"))
+            }
+            composeMergeTask = mergeTask
+            // Skip wiring Compose customDirectory during IDE Gradle sync so opening or syncing the project
+            // does not build the Wasmtime runtime; Compose reads src/commonMain/composeResources directly.
+            if (!isIdeGradleSync()) {
+                pluginManager.withPlugin("org.jetbrains.compose") {
+                    val compose = extensions.findByName("compose") as? ExtensionAware
+                    val resources = compose?.extensions?.findByName("resources")
+                    val method = resources?.javaClass?.methods?.firstOrNull { candidate ->
+                        candidate.name == "customDirectory" && candidate.parameterTypes.size == 2
+                    }
+                    if (resources != null && method != null) {
+                        method.invoke(
+                            resources,
+                            "commonMain",
+                            layout.dir(mergeTask.map { it.destinationDir }),
+                        )
+                    }
+                }
+            }
+            return mergeTask
+        }
+
+        hostSettings.onComposeRuntimeBundled { hostProject, resourcePath ->
+            val normalizedPath = resourcePath.trim('/')
+            val source: Any = if (hostProject == null) runtimeBundle else resolveExternalRuntime(hostProject)
+            ensureComposeMergeTask().configure {
+                from(source) {
+                    if (normalizedPath.isNotEmpty()) {
+                        into(normalizedPath)
+                    }
+                }
+            }
+        }
+
+        hostSettings.onJvmRuntimeBundled { hostProject, resourcePath ->
+            val normalizedPath = resourcePath.trim('/')
+            val source: Any = if (hostProject == null) runtimeBundle else resolveExternalRuntime(hostProject)
+            tasks.matching {
+                it.name == "jvmProcessResources" ||
+                    (it.name == "processResources" && !pluginManager.hasPlugin("org.jetbrains.kotlin.multiplatform"))
+            }.configureEach {
+                (this as? ProcessResources)?.from(source) {
+                    if (normalizedPath.isNotEmpty()) {
+                        into(normalizedPath)
+                    }
+                }
+            }
         }
 
         hostSettings.onBundlingEnabled {
@@ -541,21 +706,35 @@ class WasmtimeHostPlugin : Plugin<Project> {
                 }
             }
 
-            // Compose Multiplatform uses its own resource pipeline. Register generated extension resources only
-            // after the consumer has explicitly opted into bundled-extension packaging.
-            pluginManager.withPlugin("org.jetbrains.compose") {
-                val compose = extensions.findByName("compose") as? ExtensionAware
-                val resources = compose?.extensions?.findByName("resources")
-                val method = resources?.javaClass?.methods?.firstOrNull { candidate ->
-                    candidate.name == "customDirectory" && candidate.parameterTypes.size == 2
+            ensureComposeMergeTask().configure {
+                from(generatedResources.flatMap { it.outputDirectory })
+            }
+        }
+    }
+
+    private fun configureHostProxyGeneration(
+        project: Project,
+        hostSettings: WasmtimeHostSettings,
+        runtimeClasspath: Configuration,
+        contractTool: Configuration,
+    ) = with(project) {
+        if (!hostSettings.contractInterface.isPresent) return
+        val generatedProxy = tasks.register<GenerateWasmtimeHostProxyTask>(
+            "generateWasmtimeHostProxy"
+        ) {
+            apiKlibs.from(runtimeClasspath)
+            toolClasspath.from(contractTool)
+            contractInterface.set(hostSettings.contractInterface)
+            outputDirectory.convention(layout.buildDirectory.dir("generated/wasmtimeHost/kotlin"))
+        }
+        pluginManager.withPlugin("org.jetbrains.kotlin.multiplatform") {
+            dependencies.add("commonMainImplementation", SERIALIZATION_CBOR_COORDINATE)
+            extensions.getByType<KotlinMultiplatformExtension>()
+                .sourceSets.named("commonMain") {
+                    kotlin.srcDir(generatedProxy.flatMap { it.outputDirectory })
                 }
-                if (resources != null && method != null) {
-                    method.invoke(
-                        resources,
-                        "commonMain",
-                        generatedResources.flatMap { it.outputDirectory },
-                    )
-                }
+            tasks.matching { it.name.startsWith("compileKotlin") }.configureEach {
+                dependsOn(generatedProxy)
             }
         }
     }

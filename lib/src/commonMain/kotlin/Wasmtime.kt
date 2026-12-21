@@ -23,17 +23,17 @@ import kotlin.concurrent.atomics.ExperimentalAtomicApi
  * @property maxWasiPollMillis maximum delay a guest may request in one WASI `poll_oneoff` operation.
  *   `0` disables the cap.
  */
-public data class WasmtimeLimits(
+data class WasmtimeLimits(
     /** Maximum size of an untrusted root Wasm module accepted by [Wasmtime.load]. Zero disables the cap. */
-    public val maxModuleBytes: Int = 16 * 1024 * 1024,
-    public val maxMemoryBytes: Long = 64L * 1024L * 1024L,
-    public val fuel: Long = 100_000_000L,
-    public val maxExecutionMillis: Long = 30_000L,
-    public val maxTableElements: Long = 1_000_000L,
-    public val maxHostCallBytes: Int = 1 * 1024 * 1024,
-    public val maxOutputBytes: Long = 1L * 1024L * 1024L,
-    public val maxHttpResponseBytes: Int = 16 * 1024 * 1024,
-    public val maxWasiPollMillis: Long = 1_000L,
+    val maxModuleBytes: Int = 16 * 1024 * 1024,
+    val maxMemoryBytes: Long = 64L * 1024L * 1024L,
+    val fuel: Long = 100_000_000L,
+    val maxExecutionMillis: Long = 30_000L,
+    val maxTableElements: Long = 1_000_000L,
+    val maxHostCallBytes: Int = 1 * 1024 * 1024,
+    val maxOutputBytes: Long = 1L * 1024L * 1024L,
+    val maxHttpResponseBytes: Int = 16 * 1024 * 1024,
+    val maxWasiPollMillis: Long = 1_000L,
 ) {
     init {
         require(maxModuleBytes >= 0) { "maxModuleBytes must be >= 0" }
@@ -54,9 +54,9 @@ public data class WasmtimeLimits(
  * @property name header name as seen by the guest/host bridge.
  * @property value header value without transport-specific encoding.
  */
-public data class WasmtimeHttpHeader(
-    public val name: String,
-    public val value: String,
+data class WasmtimeHttpHeader(
+    val name: String,
+    val value: String,
 )
 
 /**
@@ -70,11 +70,11 @@ public data class WasmtimeHttpHeader(
  * @property headers request headers supplied by the guest.
  * @property body raw request body bytes.
  */
-public data class WasmtimeHttpRequest(
-    public val method: String,
-    public val url: String,
-    public val headers: List<WasmtimeHttpHeader> = emptyList(),
-    public val body: ByteArray = ByteArray(0),
+data class WasmtimeHttpRequest(
+    val method: String,
+    val url: String,
+    val headers: List<WasmtimeHttpHeader> = emptyList(),
+    val body: ByteArray = ByteArray(0),
 ) {
     override fun equals(other: Any?): Boolean =
         this === other || (
@@ -101,10 +101,10 @@ public data class WasmtimeHttpRequest(
  * @property headers response headers exposed to the guest.
  * @property body raw response body bytes.
  */
-public data class WasmtimeHttpResponse(
-    public val statusCode: Int,
-    public val headers: List<WasmtimeHttpHeader> = emptyList(),
-    public val body: ByteArray = ByteArray(0),
+data class WasmtimeHttpResponse(
+    val statusCode: Int,
+    val headers: List<WasmtimeHttpHeader> = emptyList(),
+    val body: ByteArray = ByteArray(0),
 ) {
     init {
         require(statusCode in 100..599) { "statusCode must be between 100 and 599" }
@@ -140,18 +140,18 @@ public data class WasmtimeHttpResponse(
  * @property maxEntries maximum files, directories, and symlinks below this mount; `0` disables this quota.
  * @property maxFileBytes maximum logical size of one regular file; `0` disables this quota.
  */
-public data class WasmtimeStorage(
+data class WasmtimeStorage(
     /** Native/JVM host directory, or an OPFS-relative directory on WasmJS. */
-    public val backingPath: String,
+    val backingPath: String,
     /** Absolute path visible to the guest. */
-    public val guestPath: String = "/data",
-    public val readOnly: Boolean = false,
+    val guestPath: String = "/data",
+    val readOnly: Boolean = false,
     /** Total bytes the guest may keep below this mount. Zero disables the quota. */
-    public val maxBytes: Long = 64L * 1024L * 1024L,
+    val maxBytes: Long = 64L * 1024L * 1024L,
     /** Maximum files, directories, and symlinks below this mount. Zero disables the quota. */
-    public val maxEntries: Int = 4_096,
+    val maxEntries: Int = 4_096,
     /** Maximum logical size of one regular file. Zero disables the quota. */
-    public val maxFileBytes: Long = 16L * 1024L * 1024L,
+    val maxFileBytes: Long = 16L * 1024L * 1024L,
 ) {
     init {
         require(backingPath.isNotBlank()) { "backingPath must not be blank" }
@@ -173,9 +173,9 @@ public data class WasmtimeStorage(
  * @property name import-module name used when linking the open-world graph.
  * @property wasm validated WebAssembly module bytes.
  */
-public data class WasmtimeRuntimeModule(
-    public val name: String,
-    public val wasm: ByteArray,
+data class WasmtimeRuntimeModule(
+    val name: String,
+    val wasm: ByteArray,
 ) {
     init {
         require(name.isNotBlank()) { "runtime module name must not be blank" }
@@ -197,8 +197,8 @@ public data class WasmtimeRuntimeModule(
  *
  * @property modules modules in the load order chosen by the runtime builder.
  */
-public data class WasmtimeRuntime(
-    public val modules: List<WasmtimeRuntimeModule>,
+data class WasmtimeRuntime(
+    val modules: List<WasmtimeRuntimeModule>,
 ) {
     init {
         require(modules.isNotEmpty()) { "runtime must contain at least one module" }
@@ -214,9 +214,9 @@ public data class WasmtimeRuntime(
  * @property moduleName import-module name recorded in `runtime.tsv`.
  * @property fileName manifest-relative Wasm file name.
  */
-public data class WasmtimeRuntimeManifestEntry(
-    public val moduleName: String,
-    public val fileName: String,
+data class WasmtimeRuntimeManifestEntry(
+    val moduleName: String,
+    val fileName: String,
 )
 
 /**
@@ -227,7 +227,7 @@ public data class WasmtimeRuntimeManifestEntry(
  *
  * @throws IllegalArgumentException if a non-empty line is malformed.
  */
-public fun parseWasmtimeRuntimeManifest(manifest: String): List<WasmtimeRuntimeManifestEntry> =
+fun parseWasmtimeRuntimeManifest(manifest: String): List<WasmtimeRuntimeManifestEntry> =
     manifest.lineSequence()
         .filter(String::isNotBlank)
         .map { line ->
@@ -257,7 +257,7 @@ public fun parseWasmtimeRuntimeManifest(manifest: String): List<WasmtimeRuntimeM
  * @param manifest text from `build/wasmtime/runtime/runtime.tsv`.
  * @param loadModule callback that loads one manifest-relative Wasm file.
  */
-public suspend fun loadWasmtimeRuntime(
+suspend fun loadWasmtimeRuntime(
     manifest: String,
     loadModule: suspend (fileName: String) -> ByteArray,
 ): WasmtimeRuntime = WasmtimeRuntime(
@@ -272,9 +272,9 @@ public suspend fun loadWasmtimeRuntime(
  * No network capability is granted when this handler is `null`. Treat [execute] as a security boundary:
  * validate the final destination and redirect policy before forwarding an untrusted guest request.
  */
-public fun interface WasmtimeHttpHandler {
+fun interface WasmtimeHttpHandler {
     /** Executes an allowed [request] and returns the response that should be exposed to guest code. */
-    public suspend fun execute(request: WasmtimeHttpRequest): WasmtimeHttpResponse
+    suspend fun execute(request: WasmtimeHttpRequest): WasmtimeHttpResponse
 }
 
 internal fun validateRuntimeModuleSizes(
@@ -311,7 +311,7 @@ internal fun validateRuntimeModuleSizes(
  * For generated suspend-contract extensions, prefer [createWasmtimeExtensionTransport] instead of calling
  * low-level exports directly.
  */
-public object Wasmtime {
+object Wasmtime {
     /**
      * Compiles [wasm] into a reusable module without instantiating it.
      *
@@ -321,7 +321,7 @@ public object Wasmtime {
      * @param maxModuleBytes maximum accepted input size, or `0` for no size cap.
      * @throws IllegalArgumentException when [wasm] is empty or exceeds [maxModuleBytes].
      */
-    public fun compile(
+    fun compile(
         wasm: ByteArray,
         maxModuleBytes: Int = WasmtimeLimits().maxModuleBytes,
     ): WasmtimeModule {
@@ -342,7 +342,7 @@ public object Wasmtime {
      *
      * @throws IllegalArgumentException when module bytes or runtime modules violate [limits].
      */
-    public fun load(
+    fun load(
         wasm: ByteArray,
         limits: WasmtimeLimits = WasmtimeLimits(),
         httpHandler: WasmtimeHttpHandler? = null,
@@ -368,7 +368,7 @@ public object Wasmtime {
  * when no more instances will be created. Closing is idempotent.
  */
 @OptIn(ExperimentalAtomicApi::class)
-public class WasmtimeModule internal constructor(
+class WasmtimeModule internal constructor(
     private val platform: PlatformWasmtimeModule,
 ) {
     private val activeUses = AtomicInt(0)
@@ -380,7 +380,7 @@ public class WasmtimeModule internal constructor(
      *
      * @throws IllegalStateException if this compiled module has already been closed.
      */
-    public fun instantiate(
+    fun instantiate(
         limits: WasmtimeLimits = WasmtimeLimits(),
         httpHandler: WasmtimeHttpHandler? = null,
         storage: WasmtimeStorage? = null,
@@ -397,7 +397,7 @@ public class WasmtimeModule internal constructor(
     }
 
     /** Releases the compiled module after any in-flight instantiation finishes. Safe to call more than once. */
-    public fun close() {
+    fun close() {
         if (!closing.compareAndSet(0, 1)) return
         if (activeUses.load() == 0) closePlatformOnce()
     }
@@ -434,7 +434,7 @@ public class WasmtimeModule internal constructor(
  * finished; previously resolved function handles become unusable when the instance closes.
  */
 @OptIn(ExperimentalAtomicApi::class)
-public class WasmtimeInstance internal constructor(
+class WasmtimeInstance internal constructor(
     private val platform: PlatformWasmtimeInstance,
 ) {
     private val lifecycleLock = AtomicInt(0)
@@ -447,14 +447,32 @@ public class WasmtimeInstance internal constructor(
     private val memories = mutableMapOf<String, WasmtimeMemory>()
 
     internal fun ensureExtensionStarted() {
-        if (!extensionStarted.compareAndSet(0, 1)) return
-        val start = try {
-            function("_start", WasmtimeFunctionType())
-        } catch (error: IllegalStateException) {
-            if (error.message?.startsWith("export not found") == true) return
-            throw error
+        while (true) {
+            when (extensionStarted.load()) {
+                2 -> return
+                1 -> continue
+                0 -> if (extensionStarted.compareAndSet(0, 1)) {
+                    runExtensionStartOnce()
+                    return
+                }
+            }
         }
-        start.call()
+    }
+
+    private fun runExtensionStartOnce() {
+        try {
+            resolveStartOrNull()?.call()
+            extensionStarted.store(2)
+        } catch (failure: Throwable) {
+            extensionStarted.store(0)
+            throw failure
+        }
+    }
+
+    private fun resolveStartOrNull(): WasmtimeFunction? = try {
+        function("_start", WasmtimeFunctionType())
+    } catch (error: IllegalStateException) {
+        if (error.message?.startsWith("export not found") == true) null else throw error
     }
 
     /**
@@ -462,7 +480,7 @@ public class WasmtimeInstance internal constructor(
      *
      * @throws IllegalStateException if the instance is closed or the export cannot be used with this ABI.
      */
-    public fun functionI32(exportName: String): WasmtimeI32Function {
+    fun functionI32(exportName: String): WasmtimeI32Function {
         beginUse()
         try {
             return withLifecycleLock {
@@ -481,7 +499,7 @@ public class WasmtimeInstance internal constructor(
     }
 
     /** Calls an `(i32, i32) -> i32` export synchronously. */
-    public fun callI32(exportName: String, first: Int, second: Int): Int =
+    fun callI32(exportName: String, first: Int, second: Int): Int =
         functionI32(exportName)(first, second)
 
     /**
@@ -489,11 +507,11 @@ public class WasmtimeInstance internal constructor(
      *
      * Use this when the guest may enter a suspending host capability such as [WasmtimeHttpHandler].
      */
-    public suspend fun callI32Async(exportName: String, first: Int, second: Int): Int =
+    suspend fun callI32Async(exportName: String, first: Int, second: Int): Int =
         functionI32(exportName).invokeAsync(first, second)
 
     /** Resolves and caches an exported scalar function with the exact [type] supplied by the caller. */
-    public fun function(exportName: String, type: WasmtimeFunctionType): WasmtimeFunction {
+    fun function(exportName: String, type: WasmtimeFunctionType): WasmtimeFunction {
         beginUse()
         try {
             return withLifecycleLock {
@@ -513,14 +531,14 @@ public class WasmtimeInstance internal constructor(
     }
 
     /** Calls an exported scalar function once. */
-    public fun call(
+    fun call(
         exportName: String,
         type: WasmtimeFunctionType,
         arguments: List<WasmValue> = emptyList(),
     ): List<WasmValue> = function(exportName, type).call(arguments)
 
     /** Resolves an exported linear memory, usually named `memory`. */
-    public fun memory(exportName: String = "memory"): WasmtimeMemory {
+    fun memory(exportName: String = "memory"): WasmtimeMemory {
         beginUse()
         try {
             return withLifecycleLock {
@@ -539,7 +557,7 @@ public class WasmtimeInstance internal constructor(
     }
 
     /** Releases the instance after in-flight calls finish. Safe to call more than once. */
-    public fun close() {
+    fun close() {
         withLifecycleLock {
             if (!closing.compareAndSet(0, 1)) return@withLifecycleLock
             i32Functions.values.forEach { it.closeInternal() }
@@ -592,7 +610,7 @@ public class WasmtimeInstance internal constructor(
  * The handle is owned by its [WasmtimeInstance] and is closed automatically with the instance.
  */
 @OptIn(ExperimentalAtomicApi::class)
-public class WasmtimeI32Function internal constructor(
+class WasmtimeI32Function internal constructor(
     private val platform: PlatformWasmtimeI32Function,
     private val ownerBeginUse: () -> Unit,
     private val ownerEndUse: () -> Unit,
@@ -602,7 +620,7 @@ public class WasmtimeI32Function internal constructor(
     private val platformClosed = AtomicInt(0)
 
     /** Invokes the export synchronously. */
-    public operator fun invoke(first: Int, second: Int): Int {
+    operator fun invoke(first: Int, second: Int): Int {
         beginUse()
         try {
             return platform.call(first, second)
@@ -612,7 +630,7 @@ public class WasmtimeI32Function internal constructor(
     }
 
     /** Calls the export without blocking the caller while an async host import is pending. */
-    public suspend fun invokeAsync(first: Int, second: Int): Int {
+    suspend fun invokeAsync(first: Int, second: Int): Int {
         beginUse()
         try {
             return platform.callAsync(first, second)

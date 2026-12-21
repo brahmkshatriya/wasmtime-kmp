@@ -29,79 +29,110 @@ val wasmtimeVersion = providers.environmentVariable("WASMTIME_VERSION").orElse("
 val wasmtimeRustVersion = providers.environmentVariable("WASMTIME_RUST_VERSION").orElse("1.97.0")
 val useFullWasmtime = providers.environmentVariable("WASMTIME_USE_FULL").orElse("0")
 val wasmtimeBash = providers.environmentVariable("WASMTIME_BASH").orElse("bash")
-val wasmtimeCompilerOptLevel = providers.environmentVariable("WASMTIME_COMPILER_OPT_LEVEL").orElse("s")
+val wasmtimeOptLevel = providers.environmentVariable("WASMTIME_OPT_LEVEL").orElse("s")
+val wasmtimeCompilerOptLevel = providers.environmentVariable("WASMTIME_COMPILER_OPT_LEVEL").orElse(wasmtimeOptLevel)
+val wasmtimeParallelCompilation = providers.environmentVariable("WASMTIME_FEATURE_PARALLEL_COMPILATION").orElse("ON")
+val wasmtimeUnwindTables = providers.environmentVariable("WASMTIME_UNWIND_TABLES").orElse("0")
 val usePrebuiltLinuxArm64 = providers.gradleProperty("wasmtimeLinuxArm64Prebuilt")
     .map(String::toBoolean)
     .orElse(false)
 
 val buildSlimWasmtimeLinux = tasks.register<Exec>("buildSlimWasmtimeLinux") {
+    description = "Build the compact Wasmtime static archive for Linux x64."
     workingDir(rootProject.projectDir)
     commandLine(wasmtimeBash.get(), project.file("src/native/build-slim-wasmtime.sh"), "linux-x64")
     inputs.file(project.file("src/native/build-slim-wasmtime.sh"))
     inputs.property("wasmtimeVersion", wasmtimeVersion)
     inputs.property("rustVersion", wasmtimeRustVersion)
+    inputs.property("optLevel", wasmtimeOptLevel)
     inputs.property("compilerOptLevel", wasmtimeCompilerOptLevel)
+    inputs.property("parallelCompilation", wasmtimeParallelCompilation)
+    inputs.property("unwindTables", wasmtimeUnwindTables)
     outputs.files(slimWasmtimeLinux, slimWasmtimeLinux.resolveSibling("build.stamp"))
 }
 
 val buildSlimWasmtimeLinuxArm64 = tasks.register<Exec>("buildSlimWasmtimeLinuxArm64") {
+    description = "Build the compact Wasmtime static archive for Linux ARM64."
     workingDir(rootProject.projectDir)
     commandLine(wasmtimeBash.get(), project.file("src/native/build-slim-wasmtime.sh"), "linux-arm64")
     inputs.file(project.file("src/native/build-slim-wasmtime.sh"))
     inputs.property("wasmtimeVersion", wasmtimeVersion)
     inputs.property("rustVersion", wasmtimeRustVersion)
+    inputs.property("optLevel", wasmtimeOptLevel)
     inputs.property("compilerOptLevel", wasmtimeCompilerOptLevel)
+    inputs.property("parallelCompilation", wasmtimeParallelCompilation)
+    inputs.property("unwindTables", wasmtimeUnwindTables)
     outputs.files(slimWasmtimeLinuxArm64, slimWasmtimeLinuxArm64.resolveSibling("build.stamp"))
 }
 
 val buildSlimWasmtimeWindows = tasks.register<Exec>("buildSlimWasmtimeWindows") {
+    description = "Build the compact Wasmtime static archive for Windows x64."
     workingDir(rootProject.projectDir)
     commandLine(wasmtimeBash.get(), project.file("src/native/build-slim-wasmtime.sh"), "windows-x64")
     inputs.file(project.file("src/native/build-slim-wasmtime.sh"))
     inputs.property("wasmtimeVersion", wasmtimeVersion)
     inputs.property("rustVersion", wasmtimeRustVersion)
+    inputs.property("optLevel", wasmtimeOptLevel)
     inputs.property("compilerOptLevel", wasmtimeCompilerOptLevel)
+    inputs.property("parallelCompilation", wasmtimeParallelCompilation)
+    inputs.property("unwindTables", wasmtimeUnwindTables)
     outputs.files(slimWasmtimeWindowsX64, slimWasmtimeWindowsX64.resolveSibling("build.stamp"))
 }
 
 
 val buildSlimWasmtimeMacosArm64 = tasks.register<Exec>("buildSlimWasmtimeMacosArm64") {
+    description = "Build the compact Wasmtime static archive for macOS ARM64."
     workingDir(rootProject.projectDir)
     commandLine(wasmtimeBash.get(), project.file("src/native/build-slim-wasmtime.sh"), "macos-arm64")
     inputs.file(project.file("src/native/build-slim-wasmtime.sh"))
     inputs.property("wasmtimeVersion", wasmtimeVersion)
     inputs.property("rustVersion", wasmtimeRustVersion)
+    inputs.property("optLevel", wasmtimeOptLevel)
     inputs.property("compilerOptLevel", wasmtimeCompilerOptLevel)
+    inputs.property("parallelCompilation", wasmtimeParallelCompilation)
+    inputs.property("unwindTables", wasmtimeUnwindTables)
     outputs.files(slimWasmtimeMacosArm64, slimWasmtimeMacosArm64.resolveSibling("build.stamp"))
 }
 
 val buildSlimWasmtimeIosArm64 = tasks.register<Exec>("buildSlimWasmtimeIosArm64") {
+    description = "Build the compact Wasmtime static archive for iOS ARM64."
     workingDir(rootProject.projectDir)
     commandLine(wasmtimeBash.get(), project.file("src/native/build-slim-wasmtime.sh"), "ios-arm64")
     inputs.file(project.file("src/native/build-slim-wasmtime.sh"))
     inputs.property("wasmtimeVersion", wasmtimeVersion)
     inputs.property("rustVersion", wasmtimeRustVersion)
+    inputs.property("optLevel", wasmtimeOptLevel)
     inputs.property("compilerOptLevel", wasmtimeCompilerOptLevel)
+    inputs.property("parallelCompilation", wasmtimeParallelCompilation)
+    inputs.property("unwindTables", wasmtimeUnwindTables)
     outputs.files(slimWasmtimeIosArm64, slimWasmtimeIosArm64.resolveSibling("build.stamp"))
 }
 
 val buildSlimWasmtimeAndroidArm64 = tasks.register<Exec>("buildSlimWasmtimeAndroidArm64") {
+    description = "Build the compact Wasmtime static archive for Android ARM64."
     workingDir(rootProject.projectDir)
     commandLine(wasmtimeBash.get(), project.file("src/native/build-slim-wasmtime.sh"), "android-arm64")
     inputs.file(project.file("src/native/build-slim-wasmtime.sh"))
     inputs.property("wasmtimeVersion", wasmtimeVersion)
     inputs.property("rustVersion", wasmtimeRustVersion)
+    inputs.property("optLevel", wasmtimeOptLevel)
     inputs.property("compilerOptLevel", wasmtimeCompilerOptLevel)
+    inputs.property("parallelCompilation", wasmtimeParallelCompilation)
+    inputs.property("unwindTables", wasmtimeUnwindTables)
     outputs.files(slimWasmtimeAndroidArm64, slimWasmtimeAndroidArm64.resolveSibling("build.stamp"))
 }
 
 val buildSlimWasmtimeAndroidX64 = tasks.register<Exec>("buildSlimWasmtimeAndroidX64") {
+    description = "Build the compact Wasmtime static archive for Android x86_64."
     workingDir(rootProject.projectDir)
     commandLine(wasmtimeBash.get(), project.file("src/native/build-slim-wasmtime.sh"), "android-x86_64")
     inputs.file(project.file("src/native/build-slim-wasmtime.sh"))
     inputs.property("wasmtimeVersion", wasmtimeVersion)
     inputs.property("rustVersion", wasmtimeRustVersion)
+    inputs.property("optLevel", wasmtimeOptLevel)
     inputs.property("compilerOptLevel", wasmtimeCompilerOptLevel)
+    inputs.property("parallelCompilation", wasmtimeParallelCompilation)
+    inputs.property("unwindTables", wasmtimeUnwindTables)
     outputs.files(slimWasmtimeAndroidX64, slimWasmtimeAndroidX64.resolveSibling("build.stamp"))
 }
 
@@ -127,6 +158,7 @@ fun org.gradle.api.Task.trackOptionalSlimArchive(file: File) {
 }
 
 tasks.register<Exec>("buildLinuxNativeBridge") {
+    description = "Build the native Wasmtime C bridge archive for Linux x64."
     if (useFullWasmtime.get() != "1") {
         dependsOn(buildSlimWasmtimeLinux)
     }
@@ -144,6 +176,7 @@ tasks.register<Exec>("buildLinuxNativeBridge") {
 }
 
 tasks.register<Exec>("buildLinuxArm64NativeBridge") {
+    description = "Build the native Wasmtime C bridge archive for Linux ARM64."
     if (!usePrebuiltLinuxArm64.get() && useFullWasmtime.get() != "1") {
         dependsOn(buildSlimWasmtimeLinuxArm64)
     }
@@ -167,6 +200,7 @@ tasks.register<Exec>("buildLinuxArm64NativeBridge") {
 }
 
 val buildWindowsNativeBridge = tasks.register<Exec>("buildWindowsNativeBridge") {
+    description = "Build the native Wasmtime C bridge archive for Windows x64."
     // The official Windows C-API static archive is MSVC-targeted; the Kotlin/Native
     // mingwX64 backend uses our GNU-targeted compact archive even when USE_FULL is set.
     dependsOn(buildSlimWasmtimeWindows)
@@ -190,6 +224,7 @@ val buildWindowsNativeBridge = tasks.register<Exec>("buildWindowsNativeBridge") 
 
 fun registerAppleNativeBridge(name: String, command: String, archive: File, outputTarget: String, slimTask: TaskProvider<Exec>) =
     tasks.register<Exec>(name) {
+        description = "Build the native Wasmtime C bridge archive for $command."
         if (useFullWasmtime.get() != "1" || command == "ios-arm64") dependsOn(slimTask)
         workingDir(rootProject.projectDir)
         commandLine(wasmtimeBash.get(), project.file("src/native/build.sh"), command)
@@ -248,11 +283,14 @@ val testNativeSecurity = tasks.register<Exec>("testNativeSecurity") {
 }
 
 val buildAndroidArm64NativeBridge = tasks.register<Exec>("buildAndroidArm64NativeBridge") {
+    description = "Build the Android ARM64 JNI Wasmtime bridge library."
     if (useFullWasmtime.get() != "1") dependsOn(buildSlimWasmtimeAndroidArm64)
     workingDir(rootProject.projectDir)
     commandLine(wasmtimeBash.get(), project.file("src/native/build.sh"), "android-arm64")
     inputs.files(
         project.file("src/native/build.sh"),
+        project.file("src/native/wasmtime_kmp_jni.map"),
+        project.file("src/native/wasmtime_kmp_no_eh.lds"),
         project.file("src/native/wasmtime_kmp.h"),
         project.file("src/native/wasmtime_kmp.c"),
         project.file("src/native/wasi_lite.h"),
@@ -263,11 +301,14 @@ val buildAndroidArm64NativeBridge = tasks.register<Exec>("buildAndroidArm64Nativ
 }
 
 val buildAndroidX64NativeBridge = tasks.register<Exec>("buildAndroidX64NativeBridge") {
+    description = "Build the Android x86_64 JNI Wasmtime bridge library."
     if (useFullWasmtime.get() != "1") dependsOn(buildSlimWasmtimeAndroidX64)
     workingDir(rootProject.projectDir)
     commandLine(wasmtimeBash.get(), project.file("src/native/build.sh"), "android-x86_64")
     inputs.files(
         project.file("src/native/build.sh"),
+        project.file("src/native/wasmtime_kmp_jni.map"),
+        project.file("src/native/wasmtime_kmp_no_eh.lds"),
         project.file("src/native/wasmtime_kmp.h"),
         project.file("src/native/wasmtime_kmp.c"),
         project.file("src/native/wasi_lite.h"),
@@ -312,11 +353,14 @@ tasks.matching { it.name == "mergeAndroidMainJniLibFolders" }.configureEach {
 }
 
 val buildJvmLinuxX64NativeBridge = tasks.register<Exec>("buildJvmLinuxX64NativeBridge") {
+    description = "Build the JVM Linux x64 JNI Wasmtime bridge library."
     if (useFullWasmtime.get() != "1") dependsOn(buildSlimWasmtimeLinux)
     workingDir(rootProject.projectDir)
     commandLine(wasmtimeBash.get(), project.file("src/native/build.sh"), "jvm-linux-x64")
     inputs.files(
         project.file("src/native/build.sh"),
+        project.file("src/native/wasmtime_kmp_jni.map"),
+        project.file("src/native/wasmtime_kmp_no_eh.lds"),
         project.file("src/native/wasmtime_kmp.h"),
         project.file("src/native/wasmtime_kmp.c"),
         project.file("src/native/wasi_lite.h"),
@@ -327,6 +371,7 @@ val buildJvmLinuxX64NativeBridge = tasks.register<Exec>("buildJvmLinuxX64NativeB
 }
 
 val buildJvmLinuxArm64NativeBridge = tasks.register<Exec>("buildJvmLinuxArm64NativeBridge") {
+    description = "Build the JVM Linux ARM64 JNI Wasmtime bridge library."
     if (!usePrebuiltLinuxArm64.get() && useFullWasmtime.get() != "1") dependsOn(buildSlimWasmtimeLinuxArm64)
     onlyIf("JVM Linux ARM64 native payload was not supplied by the ARM64 CI builder") {
         !usePrebuiltLinuxArm64.get()
@@ -335,6 +380,8 @@ val buildJvmLinuxArm64NativeBridge = tasks.register<Exec>("buildJvmLinuxArm64Nat
     commandLine(wasmtimeBash.get(), project.file("src/native/build.sh"), "jvm-linux-arm64")
     inputs.files(
         project.file("src/native/build.sh"),
+        project.file("src/native/wasmtime_kmp_jni.map"),
+        project.file("src/native/wasmtime_kmp_no_eh.lds"),
         project.file("src/native/wasmtime_kmp.h"),
         project.file("src/native/wasmtime_kmp.c"),
         project.file("src/native/wasi_lite.h"),
@@ -380,6 +427,7 @@ fun registerJvmClassifierRepositoryCopy(
     jarTask: TaskProvider<Jar>,
 ) = tasks.register(taskName) {
     group = "publishing"
+    description = "Copy ${jarTask.name} into the configured Wasmtime Maven repository."
     dependsOn(jarTask)
     doLast {
         val repository = file(wasmtimeMavenRepository.get())
@@ -430,7 +478,10 @@ kotlin {
     }
     android {
         namespace = "dev.brahmkshatriya.wasmtime"
-        compileSdk = libs.versions.compileSdk.get().toInt()
+        compileSdk {
+            val parts = libs.versions.compileSdk.get().split('.').map(String::toInt)
+            version = release(parts[0]) { minorApiLevel = parts[1] }
+        }
         minSdk = 24
     }
     jvm()

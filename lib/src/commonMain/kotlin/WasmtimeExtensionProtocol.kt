@@ -21,12 +21,12 @@ import kotlin.time.TimeSource
  *
  * [invoke] is suspend because a guest contract method may suspend on guest timers or asynchronous host calls.
  */
-public interface WasmtimeExtensionTransport {
+interface WasmtimeExtensionTransport {
     /** Whether repeated calls address the same live guest instance and may therefore use resource handles. */
-    public val supportsPersistentResources: Boolean get() = false
+    val supportsPersistentResources: Boolean get() = false
 
     /** Invokes one generated contract method with its serialized argument payload. */
-    public suspend fun invoke(methodId: Int, arguments: ByteArray = ByteArray(0)): ByteArray
+    suspend fun invoke(methodId: Int, arguments: ByteArray = ByteArray(0)): ByteArray
 
     /**
      * Invokes a contract member that is declared non-suspending.
@@ -34,18 +34,18 @@ public interface WasmtimeExtensionTransport {
      * The guest implementation must complete without suspending. Transports that cannot provide a
      * synchronous execution path (for example an isolated browser worker) may reject this operation.
      */
-    public fun invokeSync(methodId: Int, arguments: ByteArray = ByteArray(0)): ByteArray =
+    fun invokeSync(methodId: Int, arguments: ByteArray = ByteArray(0)): ByteArray =
         error("Synchronous extension invocation is not supported by this transport")
 
     /** Releases any reusable Wasm instance owned by this transport. */
-    public fun close() {}
+    fun close() {}
 }
 
 /** Structured exception reconstructed from a failure thrown inside the guest extension. */
-public class WasmtimeExtensionException(
-    public val remoteType: String,
+class WasmtimeExtensionException(
+    val remoteType: String,
     message: String,
-    public val guestStackTrace: String? = null,
+    val guestStackTrace: String? = null,
 ) : RuntimeException(message)
 
 internal interface WasmtimeServiceAwareTransport : WasmtimeExtensionTransport {
@@ -78,7 +78,7 @@ internal interface WasmtimeServiceAwareTransport : WasmtimeExtensionTransport {
  * @param maxResultBytes maximum serialized contract result/error size, or `0` to accept only empty results.
  * @throws IllegalArgumentException when input modules or [maxResultBytes] violate the configured limits.
  */
-public fun createWasmtimeExtensionTransport(
+fun createWasmtimeExtensionTransport(
     wasm: ByteArray,
     limits: WasmtimeLimits = WasmtimeLimits(),
     services: WasmtimeHostServices = WasmtimeHostServices(),
@@ -136,78 +136,103 @@ public fun createWasmtimeExtensionTransport(
         }
         throw failure
     }
-    val callGate = Mutex()
-    return object : WasmtimeServiceAwareTransport {
-        override val supportsPersistentResources: Boolean = true
+    return LocalWasmtimeExtensionTransport(
+        instance = instance,
+        router = router,
+        manifest = manifest,
+        services = services,
+        limits = limits,
+        maxArgumentBytes = maxArgumentBytes,
+        maxResultBytes = maxResultBytes,
+    )
+}
 
-        override suspend fun invoke(methodId: Int, arguments: ByteArray): ByteArray =
-            withContext(Dispatchers.Default) {
-                callGate.withLock {
-                    services.logger?.log(
-                        WasmtimeExtensionLogEvent(
-                            manifest?.id,
-                            WasmtimeExtensionLogEvent.Level.Debug,
-                            "Calling extension method $methodId (${arguments.size} argument bytes)",
-                        )
-                    )
-                    try {
-                        val result = if (limits.maxExecutionMillis > 0) {
-                            withTimeout(limits.maxExecutionMillis.milliseconds) {
-                                instance.callExtension(methodId, arguments, maxArgumentBytes, maxResultBytes)
-                            }
-                        } else {
-                            instance.callExtension(methodId, arguments, maxArgumentBytes, maxResultBytes)
-                        }
-                        services.logger?.log(
-                            WasmtimeExtensionLogEvent(
-                                manifest?.id,
-                                WasmtimeExtensionLogEvent.Level.Debug,
-                                "Extension method $methodId completed (${result.size} result bytes)",
-                            )
-                        )
-                        result
-                    } catch (failure: Throwable) {
-                        services.logger?.log(
-                            WasmtimeExtensionLogEvent(
-                                manifest?.id,
-                                WasmtimeExtensionLogEvent.Level.Error,
-                                "Extension method $methodId failed",
-                                failure,
-                            )
-                        )
-                        throw failure
-                    }
-                }
-            }
+private class LocalWasmtimeExtensionTransport(
+    private val instance: WasmtimeInstance,
+    private val router: WasmtimeHostServiceRouter?,
+    private val manifest: WasmtimeExtensionManifest?,
+    private val services: WasmtimeHostServices,
+    private val limits: WasmtimeLimits,
+    private val maxArgumentBytes: Int,
+    private val maxResultBytes: Int,
+) : WasmtimeServiceAwareTransport {
+    private val callGate = Mutex()
+    override val supportsPersistentResources: Boolean = true
 
-        override fun invokeSync(methodId: Int, arguments: ByteArray): ByteArray {
-            check(callGate.tryLock()) {
-                "extension transport is busy; a synchronous call cannot wait for another invocation"
+    override suspend fun invoke(methodId: Int, arguments: ByteArray): ByteArray =
+        withContext(Dispatchers.Default) {
+            callGate.withLock {
+                invokeLocked(methodId, arguments)
             }
-            try {
-                services.logger?.log(
-                    WasmtimeExtensionLogEvent(
-                        manifest?.id,
-                        WasmtimeExtensionLogEvent.Level.Debug,
-                        "Calling synchronous extension method $methodId (${arguments.size} argument bytes)",
-                    )
+        }
+
+    private suspend fun invokeLocked(methodId: Int, arguments: ByteArray): ByteArray {
+        services.logger?.log(
+            WasmtimeExtensionLogEvent(
+                manifest?.id,
+                WasmtimeExtensionLogEvent.Level.Debug,
+                "Calling extension method $methodId (${arguments.size} argument bytes)",
+            )
+        )
+        try {
+            val result = executeExtensionCall(methodId, arguments)
+            services.logger?.log(
+                WasmtimeExtensionLogEvent(
+                    manifest?.id,
+                    WasmtimeExtensionLogEvent.Level.Debug,
+                    "Extension method $methodId completed (${result.size} result bytes)",
                 )
-                return instance.callExtensionSync(methodId, arguments, maxArgumentBytes, maxResultBytes)
-            } finally {
-                callGate.unlock()
+            )
+            return result
+        } catch (failure: Throwable) {
+            services.logger?.log(
+                WasmtimeExtensionLogEvent(
+                    manifest?.id,
+                    WasmtimeExtensionLogEvent.Level.Error,
+                    "Extension method $methodId failed",
+                    failure,
+                )
+            )
+            throw failure
+        }
+    }
+
+    private suspend fun executeExtensionCall(methodId: Int, arguments: ByteArray): ByteArray =
+        if (limits.maxExecutionMillis > 0) {
+            withTimeout(limits.maxExecutionMillis.milliseconds) {
+                instance.callExtension(methodId, arguments, maxArgumentBytes, maxResultBytes)
             }
+        } else {
+            instance.callExtension(methodId, arguments, maxArgumentBytes, maxResultBytes)
         }
 
-        override suspend fun closeHostServices() {
-            router?.closeAll()
+    override fun invokeSync(methodId: Int, arguments: ByteArray): ByteArray {
+        check(callGate.tryLock()) {
+            "extension transport is busy; a synchronous call cannot wait for another invocation"
         }
+        try {
+            services.logger?.log(
+                WasmtimeExtensionLogEvent(
+                    manifest?.id,
+                    WasmtimeExtensionLogEvent.Level.Debug,
+                    "Calling synchronous extension method $methodId (${arguments.size} argument bytes)",
+                )
+            )
+            return instance.callExtensionSync(methodId, arguments, maxArgumentBytes, maxResultBytes)
+        } finally {
+            callGate.unlock()
+        }
+    }
 
-        override fun close() {
-            try {
-                router?.closeSync()
-            } finally {
-                instance.close()
-            }
+    override suspend fun closeHostServices() {
+        router?.closeAll()
+    }
+
+    override fun close() {
+        try {
+            router?.closeSync()
+        } finally {
+            instance.close()
         }
     }
 }
@@ -233,7 +258,7 @@ internal expect fun createPlatformWasmtimeExtensionTransport(
  * @throws IllegalArgumentException if the guest reports an invalid/oversized payload.
  * @throws CancellationException if the guest operation is cancelled.
  */
-public suspend fun WasmtimeInstance.callExtension(
+suspend fun WasmtimeInstance.callExtension(
     methodId: Int,
     arguments: ByteArray = ByteArray(0),
     maxArgumentBytes: Int = WasmtimeLimits().maxHostCallBytes,
@@ -315,7 +340,7 @@ public suspend fun WasmtimeInstance.callExtension(
  * If the guest method suspends for any reason, the call is cancelled and rejected. This keeps a Kotlin
  * non-suspending contract member non-blocking and prevents hidden coroutine/event-loop pumping.
  */
-public fun WasmtimeInstance.callExtensionSync(
+fun WasmtimeInstance.callExtensionSync(
     methodId: Int,
     arguments: ByteArray = ByteArray(0),
     maxArgumentBytes: Int = WasmtimeLimits().maxHostCallBytes,

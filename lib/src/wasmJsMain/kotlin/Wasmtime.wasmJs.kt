@@ -10,6 +10,7 @@ import kotlin.js.Promise
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
@@ -52,24 +53,37 @@ internal actual fun createPlatformWasmtimeExtensionTransport(
         }
     }
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-    val session = jsCreateExtensionWorker(
-        instantiateSource = WASM_JS_HOST_SOURCE,
-        wasm = wasm.toJsUint8Array(),
-        runtimeModules = runtime.toJsRuntimeModules(),
-        storagePath = storage?.backingPath ?: "",
-        guestPath = storage?.guestPath ?: "/data",
-        storageReadOnly = storage?.readOnly ?: true,
-        maxMemoryBytes = limits.maxMemoryBytes.toDouble(),
-        maxTableElements = limits.maxTableElements.toDouble(),
-        maxModuleBytes = limits.maxModuleBytes,
-        maxHostCallBytes = limits.maxHostCallBytes,
-        maxOutputBytes = limits.maxOutputBytes.toDouble(),
-        maxWasiPollMillis = limits.maxWasiPollMillis.toDouble(),
-        storageMaxBytes = storage?.maxBytes?.toDouble() ?: 0.0,
-        storageMaxEntries = storage?.maxEntries ?: 0,
-        storageMaxFileBytes = storage?.maxFileBytes?.toDouble() ?: 0.0,
-    ) { metadata, body ->
-        workerHttpPromise(scope, httpHandler, limits, metadata, body)
+    var activeHttpJob: Job? = null
+    val session = try {
+        jsCreateExtensionWorker(
+            instantiateSource = WASM_JS_HOST_SOURCE,
+            wasm = wasm.toJsUint8Array(),
+            runtimeModules = runtime.toJsRuntimeModules(),
+            storagePath = storage?.backingPath ?: "",
+            guestPath = storage?.guestPath ?: "/data",
+            storageReadOnly = storage?.readOnly ?: true,
+            maxMemoryBytes = limits.maxMemoryBytes.toDouble(),
+            maxTableElements = limits.maxTableElements.toDouble(),
+            maxModuleBytes = limits.maxModuleBytes,
+            maxHostCallBytes = limits.maxHostCallBytes,
+            maxOutputBytes = limits.maxOutputBytes.toDouble(),
+            maxWasiPollMillis = limits.maxWasiPollMillis.toDouble(),
+            storageMaxBytes = storage?.maxBytes?.toDouble() ?: 0.0,
+            storageMaxEntries = storage?.maxEntries ?: 0,
+            storageMaxFileBytes = storage?.maxFileBytes?.toDouble() ?: 0.0,
+            onClose = { scope.cancel() },
+        ) { metadata, body ->
+            workerHttpPromise(scope, httpHandler, limits, metadata, body) { job ->
+                activeHttpJob?.cancel()
+                activeHttpJob = job
+                job.invokeOnCompletion {
+                    if (activeHttpJob === job) activeHttpJob = null
+                }
+            }
+        }
+    } catch (failure: Throwable) {
+        scope.cancel()
+        throw failure
     }
     val gate = Mutex()
     return object : WasmtimeExtensionTransport {
@@ -87,7 +101,10 @@ internal actual fun createPlatformWasmtimeExtensionTransport(
                 maxResultBytes = maxResultBytes,
                 maxExecutionMillis = limits.maxExecutionMillis.toDouble(),
             )
-            task.awaitWorkerBytes()
+            task.awaitWorkerBytes {
+                activeHttpJob?.cancel()
+                activeHttpJob = null
+            }
         }
 
         override fun close() {
@@ -103,34 +120,62 @@ private fun workerHttpPromise(
     limits: WasmtimeLimits,
     metadata: JsAny,
     body: JsAny,
+    onJobCreated: ((Job) -> Unit)? = null,
+): Promise<JsAny> = launchHttpPromise(scope, handler, limits, metadata, body, onJobCreated)
+
+private fun launchHttpPromise(
+    scope: CoroutineScope,
+    handler: WasmtimeHttpHandler?,
+    limits: WasmtimeLimits,
+    metadata: JsAny,
+    body: JsAny,
+    onJobCreated: ((Job) -> Unit)? = null,
 ): Promise<JsAny> = Promise { resolve, reject ->
     if (handler == null) {
         reject(jsError("HTTP capability is not available"))
-    } else {
-        scope.launch {
-            try {
-                val request = decodeHttpRequestMetadata(
-                    metadata.toKotlinByteArray(),
-                    body.toKotlinByteArray(),
-                )
-                val response = encodeBoundedHttpResponse(
-                    handler.execute(request),
-                    limits.maxHttpResponseBytes,
-                )
-                resolve(
-                    jsHttpResponse(
-                        response.metadata.toJsUint8Array(),
-                        response.body.toJsUint8Array(),
-                    )
-                )
-            } catch (throwable: Throwable) {
-                reject(jsError(throwable.message ?: throwable.toString()))
-            }
+        return@Promise
+    }
+    var settled = false
+    var resultPayload: JsAny? = null
+    var failure: Throwable? = null
+    val job = scope.launch {
+        try {
+            val request = decodeHttpRequestMetadata(
+                metadata.toKotlinByteArray(),
+                body.toKotlinByteArray(),
+            )
+            val response = encodeBoundedHttpResponse(
+                handler.execute(request),
+                limits.maxHttpResponseBytes,
+            )
+            resultPayload = jsHttpResponse(
+                response.metadata.toJsUint8Array(),
+                response.body.toJsUint8Array(),
+            )
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (throwable: Throwable) {
+            failure = throwable
+        }
+    }
+    onJobCreated?.invoke(job)
+    job.invokeOnCompletion { cause ->
+        if (settled) return@invokeOnCompletion
+        settled = true
+        val payload = resultPayload
+        val error = failure ?: cause
+        if (payload != null && error == null) {
+            resolve(payload)
+        } else {
+            val message = error?.message ?: error?.toString() ?: "HTTP capability cancelled"
+            reject(jsError(message))
         }
     }
 }
 
-private suspend fun JsAny.awaitWorkerBytes(): ByteArray =
+private suspend fun JsAny.awaitWorkerBytes(
+    onCancel: (() -> Unit)? = null,
+): ByteArray =
     suspendCancellableCoroutine { continuation ->
         val _ = jsExtensionWorkerTaskPromise(this).then<JsAny?>(
             onFulfilled = { value ->
@@ -157,7 +202,10 @@ private suspend fun JsAny.awaitWorkerBytes(): ByteArray =
                 null
             },
         )
-        continuation.invokeOnCancellation { jsCancelExtensionWorkerTask(this) }
+        continuation.invokeOnCancellation {
+            onCancel?.invoke()
+            jsCancelExtensionWorkerTask(this)
+        }
     }
 
 private class WasmJsWasmtimeModule(
@@ -189,29 +237,37 @@ private class WasmJsWasmtimeInstance(
 ) : PlatformWasmtimeInstance {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val customImports: JsAny = imports.toJsHostImports()
-    private var runtime: JsAny? = jsInstantiateModule(
-        module = module,
-        runtimeModules = linkedRuntime.toJsRuntimeModules(),
-        customImports = customImports,
-        storagePath = storage?.backingPath ?: "",
-        guestPath = storage?.guestPath ?: "/data",
-        storageReadOnly = storage?.readOnly ?: true,
-        maxHostCallBytes = limits.maxHostCallBytes,
-        maxOutputBytes = limits.maxOutputBytes.toDouble(),
-        maxWasiPollMillis = limits.maxWasiPollMillis.toDouble(),
-        storageMaxBytes = storage?.maxBytes?.toDouble() ?: 0.0,
-        storageMaxEntries = storage?.maxEntries ?: 0,
-        storageMaxFileBytes = storage?.maxFileBytes?.toDouble() ?: 0.0,
-        invokeHost = { index, encodedArguments ->
-            invokeHostImport(index, encodedArguments)
-        },
-        executeHttp = { metadata, body ->
-            executeHttp(metadata, body)
-        },
-    )
+    private var activeHttpJob: Job? = null
+    private var runtime: JsAny? = null
 
     init {
-        checkMemoryLimit()
+        try {
+            runtime = jsInstantiateModule(
+                module = module,
+                runtimeModules = linkedRuntime.toJsRuntimeModules(),
+                customImports = customImports,
+                storagePath = storage?.backingPath ?: "",
+                guestPath = storage?.guestPath ?: "/data",
+                storageReadOnly = storage?.readOnly ?: true,
+                maxHostCallBytes = limits.maxHostCallBytes,
+                maxOutputBytes = limits.maxOutputBytes.toDouble(),
+                maxWasiPollMillis = limits.maxWasiPollMillis.toDouble(),
+                storageMaxBytes = storage?.maxBytes?.toDouble() ?: 0.0,
+                storageMaxEntries = storage?.maxEntries ?: 0,
+                storageMaxFileBytes = storage?.maxFileBytes?.toDouble() ?: 0.0,
+                invokeHost = { index, encodedArguments ->
+                    invokeHostImport(index, encodedArguments)
+                },
+                executeHttp = { metadata, body ->
+                    executeHttp(metadata, body)
+                },
+            )
+            checkMemoryLimit()
+        } catch (failure: Throwable) {
+            scope.cancel()
+            runtime = null
+            throw failure
+        }
     }
 
     override fun resolveI32(exportName: String): PlatformWasmtimeI32Function {
@@ -252,7 +308,10 @@ private class WasmJsWasmtimeInstance(
 
     suspend fun callAsync(function: JsAny, first: Int, second: Int): Int {
         checkNotNull(runtime) { "Wasmtime instance is closed" }
-        val result = jsCallI32Async(function, first, second).awaitInt()
+        val result = jsCallI32Async(function, first, second).awaitInt {
+            activeHttpJob?.cancel()
+            activeHttpJob = null
+        }
         checkMemoryLimit()
         return result
     }
@@ -321,33 +380,20 @@ private class WasmJsWasmtimeInstance(
     }
 
     private fun executeHttp(metadata: JsAny, body: JsAny): Promise<JsAny> =
-        Promise { resolve, reject ->
-            val handler = httpHandler
-            if (handler == null) {
-                reject(jsError("HTTP capability is not available"))
-            } else {
-                scope.launch {
-                    try {
-                        val request = decodeHttpRequestMetadata(
-                            metadata.toKotlinByteArray(),
-                            body.toKotlinByteArray(),
-                        )
-                        val response = encodeBoundedHttpResponse(
-                            handler.execute(request),
-                            limits.maxHttpResponseBytes,
-                        )
-                        resolve(
-                            jsHttpResponse(
-                                response.metadata.toJsUint8Array(),
-                                response.body.toJsUint8Array(),
-                            )
-                        )
-                    } catch (throwable: Throwable) {
-                        reject(jsError(throwable.message ?: throwable.toString()))
-                    }
+        launchHttpPromise(
+            scope = scope,
+            handler = httpHandler,
+            limits = limits,
+            metadata = metadata,
+            body = body,
+            onJobCreated = { job ->
+                activeHttpJob?.cancel()
+                activeHttpJob = job
+                job.invokeOnCompletion {
+                    if (activeHttpJob === job) activeHttpJob = null
                 }
-            }
-        }
+            },
+        )
 }
 
 private class WasmJsWasmtimeFunction(
@@ -475,7 +521,9 @@ private fun JsAny.toKotlinByteArray(): ByteArray {
     return ByteArray(size) { index -> jsGetUint8(this, index).toByte() }
 }
 
-private suspend fun Promise<JsAny>.awaitInt(): Int =
+private suspend fun Promise<JsAny>.awaitInt(
+    onCancel: (() -> Unit)? = null,
+): Int =
     suspendCancellableCoroutine { continuation ->
         val _ = then<JsAny?>(
             onFulfilled = { value ->
@@ -493,6 +541,9 @@ private suspend fun Promise<JsAny>.awaitInt(): Int =
                 null
             },
         )
+        if (onCancel != null) {
+            continuation.invokeOnCancellation { onCancel() }
+        }
     }
 
 @JsFun("(size) => new Uint8Array(size)")
@@ -615,7 +666,10 @@ private const val WASM_JS_HOST_SOURCE: String = """(module, runtimeModules, cust
                     rt.storageBytes = usage.bytes;
                     rt.storageEntries = usage.entries;
                     return dir;
-                })();
+                })().catch((error) => {
+                    rt.storageRootPromise = null;
+                    throw error;
+                });
             }
             return rt.storageRootPromise;
         };
@@ -1256,7 +1310,7 @@ private external fun jsIsBrowser(): Boolean
 @JsFun(
     """(instantiateSource, wasm, runtimeModules, storagePath, guestPath, storageReadOnly,
         maxMemoryBytes, maxTableElements, maxModuleBytes, maxHostCallBytes, maxOutputBytes,
-        maxWasiPollMillis, storageMaxBytes, storageMaxEntries, storageMaxFileBytes, executeHttp) => {
+        maxWasiPollMillis, storageMaxBytes, storageMaxEntries, storageMaxFileBytes, onClose, executeHttp) => {
         let worker = null;
         let objectUrl = null;
         let closed = false;
@@ -1276,6 +1330,7 @@ let nextHttpId = 1;
 let runtimeState = null;
 let config = null;
 let activeCallId = null;
+let cancelWake = null;
 const cancelledCalls = new Set();
 let callQueue = Promise.resolve();
 
@@ -1569,6 +1624,18 @@ const executeInvocation = async (msg) => {
         if ((argumentCommit(offset, chunk) | 0) !== 0) throw new Error('extension rejected argument commit');
     }
 
+    const sleepWake = (ms) => new Promise((resolve) => {
+        const timer = setTimeout(() => {
+            cancelWake = null;
+            resolve();
+        }, ms);
+        cancelWake = () => {
+            clearTimeout(timer);
+            cancelWake = null;
+            resolve();
+        };
+    });
+
     activeCallId = msg.callId;
     let state = PENDING;
     try {
@@ -1576,16 +1643,16 @@ const executeInvocation = async (msg) => {
         let lastPoll = performance.now();
         while (state === PENDING) {
             if (cancelledCalls.has(msg.callId) && typeof cancel === 'function') {
-                state = cancel(0, 0) | 0;
+                state = await invokeAsync(cancel, 0, 0);
                 if (state !== PENDING) break;
             }
             const wake = typeof nextWake === 'function' ? (nextWake(0, 0) | 0) : -1;
-            if (wake > 0) await new Promise((resolve) => setTimeout(resolve, wake));
+            if (wake > 0) await sleepWake(wake);
             else if (wake === 0) await Promise.resolve();
-            else await new Promise((resolve) => setTimeout(resolve, 1));
+            else await sleepWake(1);
 
             if (cancelledCalls.has(msg.callId) && typeof cancel === 'function') {
-                state = cancel(0, 0) | 0;
+                state = await invokeAsync(cancel, 0, 0);
             } else {
                 const now = performance.now();
                 const elapsed = Math.max(0, Math.min(2147483647, Math.floor(now - lastPoll)));
@@ -1595,7 +1662,10 @@ const executeInvocation = async (msg) => {
             checkMemory(runtime, config.maxMemoryBytes);
         }
     } finally {
-        if (state === PENDING && typeof cancel === 'function') cancel(0, 0);
+        if (state === PENDING && typeof cancel === 'function') {
+            try { state = await invokeAsync(cancel, 0, 0); } catch (_) {}
+        }
+        cancelWake = null;
         activeCallId = null;
         cancelledCalls.delete(msg.callId);
     }
@@ -1647,9 +1717,12 @@ self.onmessage = (event) => {
     }
     if (msg.type === 'cancel') {
         cancelledCalls.add(msg.callId);
-        if (activeCallId === msg.callId && runtimeState !== null) {
-            const cancel = resolveExtensionExport(runtimeState.runtime, '__wasmtime_extension_cancel');
-            if (typeof cancel === 'function') cancel(0, 0);
+        if (activeCallId === msg.callId) {
+            if (cancelWake !== null) cancelWake();
+            if (runtimeState !== null) {
+                const cancel = resolveExtensionExport(runtimeState.runtime, '__wasmtime_extension_cancel');
+                if (typeof cancel === 'function') invokeAsync(cancel, 0, 0).catch(() => {});
+            }
         }
         return;
     }
@@ -1679,6 +1752,11 @@ self.onmessage = (event) => {
         };
         const makeClosedError = (message) => {
             const error = new Error(message || 'extension worker is closed');
+            error.name = 'WasmtimeExtensionClosed';
+            return error;
+        };
+        const makeCancelError = (message) => {
+            const error = new Error(message || 'extension execution cancelled');
             error.name = 'WasmtimeExtensionCancelled';
             return error;
         };
@@ -1687,11 +1765,17 @@ self.onmessage = (event) => {
             closed = true;
             cleanup();
             if (readyReject !== null) readyReject(error);
+            readyResolve = null;
+            readyReject = null;
             for (const entry of pending.values()) {
                 if (entry.timer !== null) clearTimeout(entry.timer);
+                if (entry.graceTimer !== null) clearTimeout(entry.graceTimer);
                 entry.reject(error);
             }
             pending.clear();
+            if (typeof onClose === 'function') {
+                try { onClose(); } catch (_) {}
+            }
         };
 
         const ready = new Promise((resolve, reject) => {
@@ -1739,6 +1823,7 @@ self.onmessage = (event) => {
                 if (!entry) return;
                 pending.delete(msg.callId);
                 if (entry.timer !== null) clearTimeout(entry.timer);
+                if (entry.graceTimer !== null) clearTimeout(entry.graceTimer);
 
                 if (msg.type === 'result') {
                     entry.resolve(msg.bytes);
@@ -1784,15 +1869,14 @@ self.onmessage = (event) => {
                             return;
                         }
                         callId = nextCallId++;
-                        let timer = null;
-                        pending.set(callId, { resolve, reject, timer: null });
+                        const entry = { resolve, reject, timer: null, graceTimer: null };
+                        pending.set(callId, entry);
                         if (maxExecutionMillis > 0) {
-                            timer = setTimeout(() => {
+                            entry.timer = setTimeout(() => {
                                 const error = new Error('extension execution timed out after ' + maxExecutionMillis + ' ms');
                                 error.name = 'WasmtimeExtensionTimeout';
                                 failAll(error);
                             }, maxExecutionMillis);
-                            pending.get(callId).timer = timer;
                         }
                         worker.postMessage({
                             type: 'invoke', callId, methodId, arguments: argumentBytes, maxArgumentBytes, maxResultBytes,
@@ -1804,13 +1888,23 @@ self.onmessage = (event) => {
                     cancel() {
                         if (cancelled) return;
                         cancelled = true;
-                        const error = makeClosedError('extension execution cancelled');
-                        if (callId !== null && worker !== null && !closed) {
-                            worker.postMessage({ type: 'cancel', callId });
-                        }
-                        // Hard cancellation must also stop CPU-bound Wasm that cannot process messages.
-                        failAll(error);
+                        const error = makeCancelError('extension execution cancelled');
                         if (rejectOuter !== null) rejectOuter(error);
+                        if (callId === null || worker === null || closed) return;
+                        const entry = pending.get(callId);
+                        if (entry && entry.timer !== null) {
+                            clearTimeout(entry.timer);
+                            entry.timer = null;
+                        }
+                        worker.postMessage({ type: 'cancel', callId });
+                        const graceMillis = maxExecutionMillis > 0 ? Math.min(250, maxExecutionMillis) : 250;
+                        if (entry) {
+                            entry.graceTimer = setTimeout(() => {
+                                if (!pending.has(callId)) return;
+                                pending.delete(callId);
+                                failAll(makeClosedError('extension worker terminated after unresponsive cancellation'));
+                            }, graceMillis);
+                        }
                     },
                 };
             },
@@ -1837,6 +1931,7 @@ private external fun jsCreateExtensionWorker(
     storageMaxBytes: Double,
     storageMaxEntries: Int,
     storageMaxFileBytes: Double,
+    onClose: () -> Unit,
     executeHttp: (JsAny, JsAny) -> Promise<JsAny>,
 ): JsAny
 

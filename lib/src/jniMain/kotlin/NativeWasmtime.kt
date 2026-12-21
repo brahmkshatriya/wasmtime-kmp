@@ -15,7 +15,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.yield
 
@@ -255,7 +254,8 @@ internal class JniHttpHandlerBridge(
     private val handler: WasmtimeHttpHandler,
     private val maxHttpResponseBytes: Int,
 ) {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val supervisorJob = SupervisorJob()
+    private val scope = CoroutineScope(supervisorJob + Dispatchers.IO)
 
     @Volatile
     private var currentOperation: JniHttpOperation? = null
@@ -292,7 +292,7 @@ internal class JniHttpHandlerBridge(
     fun close() {
         currentOperation?.cancel()
         currentOperation = null
-        scope.cancel()
+        supervisorJob.cancel()
     }
 }
 
@@ -326,7 +326,9 @@ internal class JniHttpOperation(
             // A cancelled Wasmtime call cancels this operation through JNI.
         } catch (_: Throwable) {
             // Null response is the failure signal read by the native continuation.
-        } finally {
+        }
+    }.apply {
+        invokeOnCompletion {
             completed = true
             completion.complete(Unit)
         }

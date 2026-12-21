@@ -1,4 +1,4 @@
-@file:OptIn(org.jetbrains.kotlin.library.abi.ExperimentalLibraryAbiReader::class)
+@file:OptIn(ExperimentalLibraryAbiReader::class)
 
 package dev.brahmkshatriya.wasmtime.gradle
 
@@ -10,11 +10,13 @@ import org.jetbrains.kotlin.library.abi.AbiDeclarationContainer
 import org.jetbrains.kotlin.library.abi.AbiFunction
 import org.jetbrains.kotlin.library.abi.AbiProperty
 import org.jetbrains.kotlin.library.abi.AbiPropertyKind
+import org.jetbrains.kotlin.library.abi.AbiQualifiedName
 import org.jetbrains.kotlin.library.abi.AbiType
 import org.jetbrains.kotlin.library.abi.AbiTypeArgument
 import org.jetbrains.kotlin.library.abi.AbiTypeNullability
 import org.jetbrains.kotlin.library.abi.AbiValueParameterKind
 import org.jetbrains.kotlin.library.abi.AbiVariance
+import org.jetbrains.kotlin.library.abi.ExperimentalLibraryAbiReader
 import org.jetbrains.kotlin.library.abi.LibraryAbiReader
 
 /**
@@ -211,7 +213,7 @@ private fun allClasses(container: AbiDeclarationContainer): Sequence<AbiClass> =
     }
 }
 
-private fun org.jetbrains.kotlin.library.abi.AbiQualifiedName.kotlinName(): String =
+private fun AbiQualifiedName.kotlinName(): String =
     toString().replace('/', '.')
 
 private fun AbiType.renderType(): String = when (this) {
@@ -224,23 +226,24 @@ private fun AbiType.renderType(): String = when (this) {
                 )
         }
         val renderedArguments = arguments.takeIf { it.isNotEmpty() }
-            ?.joinToString(", ", "<", ">") { argument ->
-                when (argument) {
-                    is AbiTypeArgument.StarProjection -> "*"
-                    is AbiTypeArgument.TypeProjection -> {
-                        val prefix = when (argument.variance) {
-                            AbiVariance.INVARIANT -> ""
-                            AbiVariance.IN -> "in "
-                            AbiVariance.OUT -> "out "
-                        }
-                        prefix + argument.type.renderType()
-                    }
-                }
-            }.orEmpty()
+            ?.joinToString(", ", "<", ">") { it.renderTypeArgument() }
+            .orEmpty()
         val nullable = if (nullability == AbiTypeNullability.MARKED_NULLABLE) "?" else ""
         base + renderedArguments + nullable
     }
     else -> throw IllegalArgumentException("Unsupported Wasmtime ABI type: $this")
+}
+
+private fun AbiTypeArgument.renderTypeArgument(): String = when (this) {
+    is AbiTypeArgument.StarProjection -> "*"
+    is AbiTypeArgument.TypeProjection -> {
+        val prefix = when (variance) {
+            AbiVariance.INVARIANT -> ""
+            AbiVariance.IN -> "in "
+            AbiVariance.OUT -> "out "
+        }
+        prefix + type.renderType()
+    }
 }
 
 private fun stableMethodId(signature: String): Int {

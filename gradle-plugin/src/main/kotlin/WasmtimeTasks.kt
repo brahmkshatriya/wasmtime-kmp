@@ -30,7 +30,12 @@ import org.gradle.process.ExecOperations
 private val WASM_HEADER = byteArrayOf(0, 97, 115, 109, 1, 0, 0, 0)
 private val STRIPPED_CUSTOM_SECTIONS = setOf("name", "producers", "sourceMappingURL")
 
-private fun readUleb(bytes: ByteArray, start: Int): Pair<Int, Int> {
+private class UlebValue(
+    val value: Int,
+    val nextOffset: Int,
+)
+
+private fun readUleb(bytes: ByteArray, start: Int): UlebValue {
     var cursor = start
     var value = 0
     var shift = 0
@@ -38,7 +43,7 @@ private fun readUleb(bytes: ByteArray, start: Int): Pair<Int, Int> {
         check(cursor < bytes.size) { "Truncated ULEB128" }
         val byte = bytes[cursor++].toInt() and 0xff
         value = value or ((byte and 0x7f) shl shift)
-        if (byte and 0x80 == 0) return value to cursor
+        if (byte and 0x80 == 0) return UlebValue(value, cursor)
         shift += 7
         check(shift < 32) { "Wasm section is too large" }
     }
@@ -55,13 +60,13 @@ internal fun stripWasmMetadata(source: File, target: File) {
     while (cursor < bytes.size) {
         val sectionStart = cursor
         val sectionId = bytes[cursor++].toInt() and 0xff
-        val (payloadSize, payloadStart) = readUleb(bytes, cursor)
-        val payloadEnd = payloadStart + payloadSize
+        val payload = readUleb(bytes, cursor)
+        val payloadEnd = payload.nextOffset + payload.value
         check(payloadEnd <= bytes.size) { "Truncated Wasm section in $source" }
         val customName = if (sectionId == 0) {
-            val (nameSize, nameStart) = readUleb(bytes, payloadStart)
-            val nameEnd = nameStart + nameSize
-            if (nameEnd <= payloadEnd) bytes.copyOfRange(nameStart, nameEnd).decodeToString() else null
+            val nameHeader = readUleb(bytes, payload.nextOffset)
+            val nameEnd = nameHeader.nextOffset + nameHeader.value
+            if (nameEnd <= payloadEnd) bytes.copyOfRange(nameHeader.nextOffset, nameEnd).decodeToString() else null
         } else null
         if (customName !in STRIPPED_CUSTOM_SECTIONS) {
             output.write(bytes, sectionStart, payloadEnd - sectionStart)
@@ -267,6 +272,7 @@ abstract class ExportWasmtimeExtensionTask @Inject constructor(
             classpath(compilerClasspath)
             mainClass.set("org.jetbrains.kotlin.cli.js.KotlinWasmCompiler")
             maxHeapSize = "3g"
+            jvmArgs("--enable-native-access=ALL-UNNAMED")
             args(
                 "-Xinclude=${klib.absolutePath}",
                 "-Xir-produce-js",
@@ -534,7 +540,7 @@ abstract class BuildWasmtimeRuntimeTask @Inject constructor(
         val allLibraries = klibs.joinToString(File.pathSeparator) { it.file.absolutePath }
         val compiled = linkedMapOf<String, File>()
 
-        for (entry in compileOrder) {
+        compileOrder.forEach { entry ->
             val moduleDir = File(scratch, entry.outputName).apply { mkdirs() }
             val libraries = klibs
                 .asSequence()
@@ -544,6 +550,7 @@ abstract class BuildWasmtimeRuntimeTask @Inject constructor(
                 classpath(compilerClasspath)
                 mainClass.set("org.jetbrains.kotlin.cli.js.KotlinWasmCompiler")
                 maxHeapSize = "3g"
+                jvmArgs("--enable-native-access=ALL-UNNAMED")
                 args(
                     "-Xinclude=${entry.file.absolutePath}",
                     "-Xir-produce-js",
@@ -589,7 +596,7 @@ abstract class BuildWasmtimeRuntimeTask @Inject constructor(
 
         val manifest = mutableListOf<String>()
         var fileIndex = 0
-        for (entry in ordered) {
+        ordered.forEach { entry ->
             val safe = entry.uniqueName.replace(Regex("[^A-Za-z0-9._-]+"), "_")
             val fileName = "%02d-%s.wasm".format(fileIndex++, safe)
             checkNotNull(processed[entry.uniqueName]).copyTo(File(output, fileName), overwrite = true)

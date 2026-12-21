@@ -23,6 +23,7 @@ val wasmtimeScmUrl = providers.gradleProperty("wasmtimeScmUrl")
 subprojects {
     pluginManager.withPlugin("maven-publish") {
         val emptyJavadocJar = tasks.register<Jar>("emptyJavadocJar") {
+            description = "Creates an empty Javadoc JAR for Maven publication metadata."
             archiveClassifier.set("javadoc")
         }
 

@@ -1,17 +1,23 @@
 package dev.brahmkshatriya.wasmtime
 
+import kotlin.concurrent.atomics.AtomicInt
+import kotlin.concurrent.atomics.ExperimentalAtomicApi
+import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 
-public const val WASMTIME_EXTENSION_API_VERSION: Int = 2
+const val WASMTIME_EXTENSION_API_VERSION: Int = 2
 
 /** Capabilities declared by an extension bundle. They describe requirements; the host still chooses what to grant. */
-public enum class WasmtimeExtensionCapability {
+enum class WasmtimeExtensionCapability {
     Http,
     WebSockets,
     Tcp,
@@ -26,13 +32,13 @@ public enum class WasmtimeExtensionCapability {
 }
 
 /** Build-time metadata packaged next to an extension Wasm artifact. */
-public data class WasmtimeExtensionManifest(
-    public val id: String,
-    public val name: String,
-    public val version: String,
-    public val apiVersion: Int,
-    public val contract: String,
-    public val capabilities: Set<WasmtimeExtensionCapability> = emptySet(),
+data class WasmtimeExtensionManifest(
+    val id: String,
+    val name: String,
+    val version: String,
+    val apiVersion: Int,
+    val contract: String,
+    val capabilities: Set<WasmtimeExtensionCapability> = emptySet(),
 ) {
     init {
         require(id.isNotBlank()) { "extension id must not be blank" }
@@ -44,7 +50,7 @@ public data class WasmtimeExtensionManifest(
 }
 
 /** Parses the deterministic `extension.properties` emitted by the Gradle extension plugin. */
-public fun parseWasmtimeExtensionManifest(text: String): WasmtimeExtensionManifest {
+fun parseWasmtimeExtensionManifest(text: String): WasmtimeExtensionManifest {
     val values = text.lineSequence()
         .map(String::trim)
         .filter { it.isNotEmpty() && !it.startsWith('#') }
@@ -73,33 +79,33 @@ public fun parseWasmtimeExtensionManifest(text: String): WasmtimeExtensionManife
 }
 
 /** Host-side log sink for extension loading, calls, failures, and shutdown. */
-public fun interface WasmtimeExtensionLogger {
-    public fun log(event: WasmtimeExtensionLogEvent)
+fun interface WasmtimeExtensionLogger {
+    fun log(event: WasmtimeExtensionLogEvent)
 }
 
-public data class WasmtimeExtensionLogEvent(
-    public val extensionId: String?,
-    public val level: Level,
-    public val message: String,
-    public val throwable: Throwable? = null,
+data class WasmtimeExtensionLogEvent(
+    val extensionId: String?,
+    val level: Level,
+    val message: String,
+    val throwable: Throwable? = null,
 ) {
-    public enum class Level { Debug, Info, Warning, Error }
+    enum class Level { Debug, Info, Warning, Error }
 }
 
 /** Resolves host-owned credentials without exposing their secret values to guest memory. */
-public fun interface WasmtimeCredentialProvider {
+fun interface WasmtimeCredentialProvider {
     /** Returns headers that the host should inject for [name] and [request]. */
-    public suspend fun headers(name: String, request: WasmtimeHttpRequest): List<WasmtimeHttpHeader>
+    suspend fun headers(name: String, request: WasmtimeHttpRequest): List<WasmtimeHttpHeader>
 }
 
 /** Opens a named host resource as a pull-based byte stream. */
-public fun interface WasmtimeResourceProvider {
-    public suspend fun open(name: String): WasmtimeByteStream?
+fun interface WasmtimeResourceProvider {
+    suspend fun open(name: String): WasmtimeByteStream?
 }
 
 /** Handler for one host-owned resource exposed to a Wasm extension by opaque handle. */
-public fun interface WasmtimeHostResourceHandler {
-    public suspend fun invoke(operation: Int, payload: ByteArray): ByteArray
+fun interface WasmtimeHostResourceHandler {
+    suspend fun invoke(operation: Int, payload: ByteArray): ByteArray
 }
 
 private data class WasmtimeHostResourceEntry(
@@ -112,7 +118,7 @@ private data class WasmtimeHostResourceEntry(
  *
  * Handles are application-level values: callers transport the returned [Long] inside their own CBOR DTO.
  */
-public class WasmtimeHostResourceRegistry(
+class WasmtimeHostResourceRegistry(
     private val maxResources: Int = 4_096,
 ) {
     private val lock = Mutex()
@@ -123,7 +129,7 @@ public class WasmtimeHostResourceRegistry(
         require(maxResources > 0) { "maxResources must be positive" }
     }
 
-    public suspend fun register(
+    suspend fun register(
         handler: WasmtimeHostResourceHandler,
         close: suspend () -> Unit = {},
     ): Long = lock.withLock {
@@ -135,7 +141,7 @@ public class WasmtimeHostResourceRegistry(
     }
 
     /** Registers a callback using the standard CALL operation. */
-    public suspend fun registerCallback(callback: suspend (ByteArray) -> ByteArray): Long =
+    suspend fun registerCallback(callback: suspend (ByteArray) -> ByteArray): Long =
         register(
             handler = { operation, payload ->
                 require(operation == WasmtimeRemoteResourceOperation.CALL) {
@@ -146,7 +152,7 @@ public class WasmtimeHostResourceRegistry(
         )
 
     /** Registers a standard pull stream. A `null` value is encoded as end-of-stream. */
-    public suspend fun registerStream(
+    suspend fun registerStream(
         next: suspend () -> ByteArray?,
         close: suspend () -> Unit = {},
     ): Long = register(
@@ -161,18 +167,27 @@ public class WasmtimeHostResourceRegistry(
     )
 
     /** Registers a host [Flow] as a backpressured pull stream for the guest. */
-    public suspend fun registerFlow(scope: CoroutineScope, flow: Flow<ByteArray>): Long {
+    suspend fun registerFlow(scope: CoroutineScope, flow: Flow<ByteArray>): Long {
         val channel = Channel<ByteArray>(capacity = 0)
         val job = scope.launch {
+            var failure: Throwable? = null
             try {
                 flow.collect { channel.send(it) }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (cause: Throwable) {
+                failure = cause
             } finally {
-                channel.close()
+                channel.close(failure)
             }
         }
         return try {
             registerStream(
-                next = { channel.receiveCatching().getOrNull() },
+                next = {
+                    val result = channel.receiveCatching()
+                    result.exceptionOrNull()?.let { throw it }
+                    result.getOrNull()
+                },
                 close = {
                     job.cancel()
                     channel.cancel()
@@ -185,18 +200,26 @@ public class WasmtimeHostResourceRegistry(
         }
     }
 
-    public suspend fun release(handle: Long): Boolean {
-        val entry = lock.withLock { resources.remove(handle) } ?: return false
-        entry.close()
-        return true
+    suspend fun release(handle: Long): Boolean = withContext(NonCancellable) {
+        val entry = lock.withLock { resources.remove(handle) } ?: return@withContext false
+        try {
+            entry.close()
+        } catch (_: Throwable) {
+        }
+        true
     }
 
     /** Releases every resource in this registry. */
-    public suspend fun clear() {
+    suspend fun clear(): Unit = withContext(NonCancellable) {
         val entries = lock.withLock {
             resources.values.toList().also { resources.clear() }
         }
-        entries.forEach { it.close() }
+        entries.forEach { entry ->
+            try {
+                entry.close()
+            } catch (_: Throwable) {
+            }
+        }
     }
 
     internal suspend fun invokeOrNull(handle: Long, operation: Int, payload: ByteArray): ByteArray? {
@@ -214,7 +237,7 @@ public class WasmtimeHostResourceRegistry(
  * Guest requests select a credential by sending [CREDENTIAL_HEADER]. The marker is stripped before the
  * delegate sees the request; only the host resolves the secret headers.
  */
-public class WasmtimeHttpService(
+class WasmtimeHttpService(
     private val delegate: WasmtimeHttpHandler,
     private val credentials: WasmtimeCredentialProvider? = null,
 ) : WasmtimeHttpHandler {
@@ -232,21 +255,21 @@ public class WasmtimeHttpService(
         return delegate.execute(clean.copy(headers = clean.headers + injected))
     }
 
-    public companion object {
-        public const val CREDENTIAL_HEADER: String = "X-Wasmtime-Credential"
+    companion object {
+        const val CREDENTIAL_HEADER: String = "X-Wasmtime-Credential"
     }
 }
 
 /** Host capabilities granted to one loaded extension. */
-public data class WasmtimeHostServices(
-    public val http: WasmtimeHttpHandler? = null,
-    public val storage: WasmtimeExtensionStorage? = null,
-    public val credentials: WasmtimeCredentialProvider? = null,
-    public val resources: WasmtimeResourceProvider? = null,
-    public val remoteResources: WasmtimeHostResourceRegistry? = null,
-    public val logger: WasmtimeExtensionLogger? = null,
-    public val webSocket: WasmtimeWebSocketHandler? = null,
-    public val sockets: WasmtimeSocketHandler? = null,
+data class WasmtimeHostServices(
+    val http: WasmtimeHttpHandler? = null,
+    val storage: WasmtimeExtensionStorage? = null,
+    val credentials: WasmtimeCredentialProvider? = null,
+    val resources: WasmtimeResourceProvider? = null,
+    val remoteResources: WasmtimeHostResourceRegistry? = null,
+    val logger: WasmtimeExtensionLogger? = null,
+    val webSocket: WasmtimeWebSocketHandler? = null,
+    val sockets: WasmtimeSocketHandler? = null,
 ) {
     internal fun createServiceRouter(extensionId: String? = null): WasmtimeHostServiceRouter? {
         val network = http?.let { WasmtimeHttpService(it, credentials) }
@@ -271,12 +294,10 @@ public data class WasmtimeHostServices(
         )
     }
 
-    internal fun effectiveHttp(extensionId: String? = null): WasmtimeHttpHandler? =
-        createServiceRouter(extensionId)
-
     internal fun effectiveStorage(): WasmtimeStorage? = storage?.toMount()
 }
 
+@OptIn(ExperimentalAtomicApi::class)
 internal class WasmtimeHostServiceRouter(
     private val network: WasmtimeHttpHandler?,
     private val credentials: WasmtimeCredentialProvider?,
@@ -287,16 +308,66 @@ internal class WasmtimeHostServiceRouter(
     private val logger: WasmtimeExtensionLogger?,
     private val extensionId: String?,
 ) : WasmtimeHttpHandler {
-    private val streamLock = Mutex()
+    private val stateLock = AtomicInt(0)
+    private var closed: Boolean = false
+
     private val streams = mutableMapOf<Int, WasmtimeByteStream>()
     private var nextHandle: Int = 1
 
-    private val netLock = Mutex()
     private var nextNetHandle: Long = 1L
     private val openWebSockets = mutableMapOf<Long, WasmtimeWebSocketSession>()
     private val openTcpSockets = mutableMapOf<Long, WasmtimeTcpSocket>()
     private val openTcpServerSockets = mutableMapOf<Long, WasmtimeTcpServerSocket>()
     private val openUdpSockets = mutableMapOf<Long, WasmtimeUdpSocket>()
+
+    private inline fun <T> withStateLock(block: () -> T): T {
+        while (!stateLock.compareAndSet(0, 1)) {
+            // Critical sections only touch in-memory maps and flags; never suspend under this lock.
+        }
+        try {
+            return block()
+        } finally {
+            stateLock.store(0)
+        }
+    }
+
+    private suspend inline fun <T> registerOrClose(
+        resource: T,
+        crossinline register: () -> Long?,
+        crossinline closeAsync: suspend (T) -> Unit,
+        crossinline closeSyncFallback: (T) -> Unit,
+    ): Long? {
+        return try {
+            coroutineContext.ensureActive()
+            val handle = withStateLock {
+                if (closed) null else register()
+            }
+            if (handle == null) {
+                closeSafely(resource, closeAsync, closeSyncFallback)
+            }
+            handle
+        } catch (failure: Throwable) {
+            closeSafely(resource, closeAsync, closeSyncFallback)
+            throw failure
+        }
+    }
+
+    private suspend inline fun <T> closeSafely(
+        resource: T,
+        crossinline closeAsync: suspend (T) -> Unit,
+        crossinline closeSyncFallback: (T) -> Unit,
+    ) {
+        withContext(NonCancellable) {
+            try {
+                closeAsync(resource)
+            } catch (_: Throwable) {
+                try {
+                    closeSyncFallback(resource)
+                } catch (_: Throwable) {
+                }
+            }
+        }
+    }
 
     override suspend fun execute(request: WasmtimeHttpRequest): WasmtimeHttpResponse {
         if (request.url == LOG_SERVICE_URL) return log(request)
@@ -314,361 +385,436 @@ internal class WasmtimeHostServiceRouter(
         }
     }
 
-    private suspend fun handleWebSocket(request: WasmtimeHttpRequest): WasmtimeHttpResponse {
-        return mapServiceError {
+    private suspend fun handleWebSocket(request: WasmtimeHttpRequest): WasmtimeHttpResponse =
+        mapServiceError {
             when (request.method) {
-                "WS_CONNECT" -> {
-                    val handler = webSocket
-                        ?: return@mapServiceError errorResponse(501, "WebSocket capability is not granted")
-                    val url = request.header(KTOR_WASI_HEADER_URL)
-                        ?: return@mapServiceError errorResponse(400, "Missing $KTOR_WASI_HEADER_URL")
-                    val credentialNames = request.headers
-                        .filter { it.name.equals(WasmtimeHttpService.CREDENTIAL_HEADER, ignoreCase = true) }
-                        .map(WasmtimeHttpHeader::value)
-                    val cleanHeaders = request.headers.filterNot {
-                        it.name.startsWith("X-Ktor-Wasi-", ignoreCase = true) ||
-                            it.name.equals(WasmtimeHttpService.CREDENTIAL_HEADER, ignoreCase = true)
-                    }
-                    val injected = if (credentialNames.isEmpty()) {
-                        emptyList()
-                    } else {
-                        val provider = credentials
-                            ?: throw WasmtimePermissionDeniedException(
-                                "Extension requested a credential but no credential provider is configured",
-                            )
-                        val pseudoReq = WasmtimeHttpRequest(method = "GET", url = url, headers = cleanHeaders)
-                        credentialNames.flatMap { provider.headers(it, pseudoReq) }
-                    }
-                    val connectResp = handler.connect(
-                        WasmtimeWebSocketConnectRequest(url = url, headers = cleanHeaders + injected),
-                    )
-                    val handle = netLock.withLock {
-                        val id = nextNetHandle++
-                        openWebSockets[id] = connectResp.session
-                        id
-                    }
-                    WasmtimeHttpResponse(
-                        statusCode = 101,
-                        headers = listOf(WasmtimeHttpHeader(KTOR_WASI_HEADER_HANDLE, handle.toString())) +
-                            connectResp.responseHeaders,
-                    )
-                }
-
-                "WS_SEND" -> {
-                    val handle = request.header(KTOR_WASI_HEADER_HANDLE)?.toLongOrNull()
-                        ?: return@mapServiceError errorResponse(400, "Missing $KTOR_WASI_HEADER_HANDLE")
-                    val session = netLock.withLock { openWebSockets[handle] }
-                        ?: return@mapServiceError errorResponse(404, "WebSocket handle $handle not found")
-                    val type = when (request.header(KTOR_WASI_HEADER_FRAME_TYPE)?.uppercase()) {
-                        "TEXT" -> WasmtimeWebSocketFrameType.Text
-                        "BINARY" -> WasmtimeWebSocketFrameType.Binary
-                        "CLOSE" -> WasmtimeWebSocketFrameType.Close
-                        "PING" -> WasmtimeWebSocketFrameType.Ping
-                        "PONG" -> WasmtimeWebSocketFrameType.Pong
-                        else -> return@mapServiceError errorResponse(400, "Invalid frame type")
-                    }
-                    val fin = request.header(KTOR_WASI_HEADER_FIN) != "0"
-                    session.send(WasmtimeWebSocketFrame(type = type, data = request.body, fin = fin))
-                    WasmtimeHttpResponse(204)
-                }
-
-                "WS_RECEIVE" -> {
-                    val handle = request.header(KTOR_WASI_HEADER_HANDLE)?.toLongOrNull()
-                        ?: return@mapServiceError errorResponse(400, "Missing $KTOR_WASI_HEADER_HANDLE")
-                    val timeoutMs = request.header(KTOR_WASI_HEADER_TIMEOUT_MS)?.toLongOrNull() ?: 25L
-                    val session = netLock.withLock { openWebSockets[handle] }
-                        ?: return@mapServiceError WasmtimeHttpResponse(204)
-                    when (val result = session.receive(timeoutMs)) {
-                        is WasmtimeReceiveResult.Value -> {
-                            val frame = result.value
-                            val typeName = when (frame.type) {
-                                WasmtimeWebSocketFrameType.Text -> "TEXT"
-                                WasmtimeWebSocketFrameType.Binary -> "BINARY"
-                                WasmtimeWebSocketFrameType.Close -> "CLOSE"
-                                WasmtimeWebSocketFrameType.Ping -> "PING"
-                                WasmtimeWebSocketFrameType.Pong -> "PONG"
-                            }
-                            WasmtimeHttpResponse(
-                                statusCode = 200,
-                                headers = listOf(
-                                    WasmtimeHttpHeader(KTOR_WASI_HEADER_FRAME_TYPE, typeName),
-                                    WasmtimeHttpHeader(KTOR_WASI_HEADER_FIN, if (frame.fin) "1" else "0"),
-                                ),
-                                body = frame.data,
-                            )
-                        }
-                        WasmtimeReceiveResult.Closed -> WasmtimeHttpResponse(204)
-                        WasmtimeReceiveResult.Timeout -> WasmtimeHttpResponse(408)
-                    }
-                }
-
-                "WS_CLOSE" -> {
-                    val handle = request.header(KTOR_WASI_HEADER_HANDLE)?.toLongOrNull()
-                        ?: return@mapServiceError errorResponse(400, "Missing $KTOR_WASI_HEADER_HANDLE")
-                    val code = request.header(KTOR_WASI_HEADER_CLOSE_CODE)?.toShortOrNull() ?: 1000.toShort()
-                    val reason = request.body.decodeToString()
-                    val session = netLock.withLock { openWebSockets.remove(handle) }
-                    session?.close(code, reason)
-                    WasmtimeHttpResponse(204)
-                }
-
+                "WS_CONNECT" -> handleWsConnect(request)
+                "WS_SEND" -> handleWsSend(request)
+                "WS_RECEIVE" -> handleWsReceive(request)
+                "WS_CLOSE" -> handleWsClose(request)
                 else -> WasmtimeHttpResponse(405)
             }
+        }
+
+    private suspend fun handleWsConnect(request: WasmtimeHttpRequest): WasmtimeHttpResponse {
+        val handler = webSocket
+            ?: return errorResponse(501, "WebSocket capability is not granted")
+        val url = request.header(KTOR_WASI_HEADER_URL)
+            ?: return errorResponse(400, "Missing $KTOR_WASI_HEADER_URL")
+        val credentialNames = request.headers
+            .filter { it.name.equals(WasmtimeHttpService.CREDENTIAL_HEADER, ignoreCase = true) }
+            .map(WasmtimeHttpHeader::value)
+        val cleanHeaders = request.headers.filterNot {
+            it.name.startsWith("X-Ktor-Wasi-", ignoreCase = true) ||
+                it.name.equals(WasmtimeHttpService.CREDENTIAL_HEADER, ignoreCase = true)
+        }
+        val injected = resolveWsCredentialHeaders(url, cleanHeaders, credentialNames)
+        if (withStateLock { closed }) {
+            return errorResponse(503, "Host services are closed")
+        }
+        val connectResp = handler.connect(
+            WasmtimeWebSocketConnectRequest(url = url, headers = cleanHeaders + injected),
+        )
+        val handle = registerOrClose(
+            resource = connectResp.session,
+            register = {
+                val id = nextNetHandle++
+                openWebSockets[id] = connectResp.session
+                id
+            },
+            closeAsync = { it.close() },
+            closeSyncFallback = { it.closeNow() },
+        ) ?: return errorResponse(503, "Host services are closed")
+        return WasmtimeHttpResponse(
+            statusCode = 101,
+            headers = listOf(WasmtimeHttpHeader(KTOR_WASI_HEADER_HANDLE, handle.toString())) +
+                connectResp.responseHeaders,
+        )
+    }
+
+    private suspend fun resolveWsCredentialHeaders(
+        url: String,
+        cleanHeaders: List<WasmtimeHttpHeader>,
+        credentialNames: List<String>,
+    ): List<WasmtimeHttpHeader> {
+        if (credentialNames.isEmpty()) return emptyList()
+        val provider = credentials
+            ?: throw WasmtimePermissionDeniedException(
+                "Extension requested a credential but no credential provider is configured",
+            )
+        val pseudoReq = WasmtimeHttpRequest(method = "GET", url = url, headers = cleanHeaders)
+        return credentialNames.flatMap { provider.headers(it, pseudoReq) }
+    }
+
+    private suspend fun handleWsSend(request: WasmtimeHttpRequest): WasmtimeHttpResponse {
+        val handle = request.header(KTOR_WASI_HEADER_HANDLE)?.toLongOrNull()
+            ?: return errorResponse(400, "Missing $KTOR_WASI_HEADER_HANDLE")
+        val session = withStateLock { if (closed) null else openWebSockets[handle] }
+            ?: return errorResponse(404, "WebSocket handle $handle not found")
+        val type = when (request.header(KTOR_WASI_HEADER_FRAME_TYPE)?.uppercase()) {
+            "TEXT" -> WasmtimeWebSocketFrameType.Text
+            "BINARY" -> WasmtimeWebSocketFrameType.Binary
+            "CLOSE" -> WasmtimeWebSocketFrameType.Close
+            "PING" -> WasmtimeWebSocketFrameType.Ping
+            "PONG" -> WasmtimeWebSocketFrameType.Pong
+            else -> return errorResponse(400, "Invalid frame type")
+        }
+        val fin = request.header(KTOR_WASI_HEADER_FIN) != "0"
+        session.send(WasmtimeWebSocketFrame(type = type, data = request.body, fin = fin))
+        return WasmtimeHttpResponse(204)
+    }
+
+    private suspend fun handleWsReceive(request: WasmtimeHttpRequest): WasmtimeHttpResponse {
+        val handle = request.header(KTOR_WASI_HEADER_HANDLE)?.toLongOrNull()
+            ?: return errorResponse(400, "Missing $KTOR_WASI_HEADER_HANDLE")
+        val timeoutMs = request.header(KTOR_WASI_HEADER_TIMEOUT_MS)?.toLongOrNull() ?: 25L
+        val session = withStateLock { if (closed) null else openWebSockets[handle] }
+            ?: return WasmtimeHttpResponse(204)
+        return when (val result = session.receive(timeoutMs)) {
+            is WasmtimeReceiveResult.Value -> {
+                val frame = result.value
+                val typeName = when (frame.type) {
+                    WasmtimeWebSocketFrameType.Text -> "TEXT"
+                    WasmtimeWebSocketFrameType.Binary -> "BINARY"
+                    WasmtimeWebSocketFrameType.Close -> "CLOSE"
+                    WasmtimeWebSocketFrameType.Ping -> "PING"
+                    WasmtimeWebSocketFrameType.Pong -> "PONG"
+                }
+                WasmtimeHttpResponse(
+                    statusCode = 200,
+                    headers = listOf(
+                        WasmtimeHttpHeader(KTOR_WASI_HEADER_FRAME_TYPE, typeName),
+                        WasmtimeHttpHeader(KTOR_WASI_HEADER_FIN, if (frame.fin) "1" else "0"),
+                    ),
+                    body = frame.data,
+                )
+            }
+            WasmtimeReceiveResult.Closed -> WasmtimeHttpResponse(204)
+            WasmtimeReceiveResult.Timeout -> WasmtimeHttpResponse(408)
         }
     }
 
-    private suspend fun handleSocket(request: WasmtimeHttpRequest): WasmtimeHttpResponse {
-        return mapServiceError {
+    private suspend fun handleWsClose(request: WasmtimeHttpRequest): WasmtimeHttpResponse {
+        val handle = request.header(KTOR_WASI_HEADER_HANDLE)?.toLongOrNull()
+            ?: return errorResponse(400, "Missing $KTOR_WASI_HEADER_HANDLE")
+        val code = request.header(KTOR_WASI_HEADER_CLOSE_CODE)?.toShortOrNull() ?: 1000.toShort()
+        val reason = request.body.decodeToString()
+        val session = withStateLock { openWebSockets.remove(handle) }
+        if (session != null) {
+            closeSafely(session, { it.close(code, reason) }, { it.closeNow() })
+        }
+        return WasmtimeHttpResponse(204)
+    }
+
+    private suspend fun handleSocket(request: WasmtimeHttpRequest): WasmtimeHttpResponse =
+        mapServiceError {
             when (request.method) {
-                "TCP_CONNECT" -> {
-                    val handler = sockets
-                        ?: return@mapServiceError errorResponse(501, "TCP socket capability is not granted")
-                    val host = request.header(KTOR_WASI_HEADER_HOST)
-                        ?: return@mapServiceError errorResponse(400, "Missing $KTOR_WASI_HEADER_HOST")
-                    val port = request.header(KTOR_WASI_HEADER_PORT)?.toIntOrNull()
-                        ?: return@mapServiceError errorResponse(400, "Missing $KTOR_WASI_HEADER_PORT")
-                    val timeoutMs = request.header(KTOR_WASI_HEADER_TIMEOUT_MS)?.toLongOrNull()
-                    val noDelay = request.header(KTOR_WASI_HEADER_NO_DELAY) != "0"
-                    val keepAlive = request.header(KTOR_WASI_HEADER_KEEP_ALIVE)?.let { it != "0" }
-                    val socket = handler.connectTcp(host, port, timeoutMs, noDelay, keepAlive)
-                    val handle = netLock.withLock {
-                        val id = nextNetHandle++
-                        openTcpSockets[id] = socket
-                        id
-                    }
-                    WasmtimeHttpResponse(
-                        statusCode = 200,
-                        headers = listOf(
-                            WasmtimeHttpHeader(KTOR_WASI_HEADER_HANDLE, handle.toString()),
-                            WasmtimeHttpHeader(KTOR_WASI_HEADER_LOCAL_HOST, socket.localAddress.host),
-                            WasmtimeHttpHeader(KTOR_WASI_HEADER_LOCAL_PORT, socket.localAddress.port.toString()),
-                            WasmtimeHttpHeader(KTOR_WASI_HEADER_REMOTE_HOST, socket.remoteAddress.host),
-                            WasmtimeHttpHeader(KTOR_WASI_HEADER_REMOTE_PORT, socket.remoteAddress.port.toString()),
-                        ),
-                    )
-                }
-
-                "TCP_READ" -> {
-                    val handle = request.header(KTOR_WASI_HEADER_HANDLE)?.toLongOrNull()
-                        ?: return@mapServiceError errorResponse(400, "Missing $KTOR_WASI_HEADER_HANDLE")
-                    val maxBytes = request.header(KTOR_WASI_HEADER_MAX_BYTES)?.toIntOrNull() ?: 16_384
-                    val timeoutMs = request.header(KTOR_WASI_HEADER_TIMEOUT_MS)?.toLongOrNull() ?: 25L
-                    val socket = netLock.withLock { openTcpSockets[handle] }
-                        ?: return@mapServiceError WasmtimeHttpResponse(204)
-                    when (val result = socket.read(maxBytes, timeoutMs)) {
-                        is WasmtimeReceiveResult.Value -> WasmtimeHttpResponse(206, body = result.value)
-                        WasmtimeReceiveResult.Closed -> WasmtimeHttpResponse(204)
-                        WasmtimeReceiveResult.Timeout -> WasmtimeHttpResponse(408)
-                    }
-                }
-
-                "TCP_WRITE" -> {
-                    val handle = request.header(KTOR_WASI_HEADER_HANDLE)?.toLongOrNull()
-                        ?: return@mapServiceError errorResponse(400, "Missing $KTOR_WASI_HEADER_HANDLE")
-                    val socket = netLock.withLock { openTcpSockets[handle] }
-                        ?: return@mapServiceError errorResponse(404, "TCP socket handle $handle not found")
-                    socket.write(request.body)
-                    WasmtimeHttpResponse(204)
-                }
-
-                "TCP_BIND" -> {
-                    val handler = sockets
-                        ?: return@mapServiceError errorResponse(501, "TCP socket capability is not granted")
-                    val localHost = request.header(KTOR_WASI_HEADER_LOCAL_HOST) ?: "0.0.0.0"
-                    val localPort = request.header(KTOR_WASI_HEADER_LOCAL_PORT)?.toIntOrNull() ?: 0
-                    val backlog = request.header(KTOR_WASI_HEADER_BACKLOG)?.toIntOrNull() ?: 511
-                    val reuseAddress = request.header(KTOR_WASI_HEADER_REUSE_ADDRESS) == "1"
-                    val server = handler.bindTcp(localHost, localPort, backlog, reuseAddress)
-                    val handle = netLock.withLock {
-                        val id = nextNetHandle++
-                        openTcpServerSockets[id] = server
-                        id
-                    }
-                    WasmtimeHttpResponse(
-                        statusCode = 200,
-                        headers = listOf(
-                            WasmtimeHttpHeader(KTOR_WASI_HEADER_HANDLE, handle.toString()),
-                            WasmtimeHttpHeader(KTOR_WASI_HEADER_LOCAL_HOST, server.localAddress.host),
-                            WasmtimeHttpHeader(KTOR_WASI_HEADER_LOCAL_PORT, server.localAddress.port.toString()),
-                        ),
-                    )
-                }
-
-                "TCP_ACCEPT" -> {
-                    val handle = request.header(KTOR_WASI_HEADER_HANDLE)?.toLongOrNull()
-                        ?: return@mapServiceError errorResponse(400, "Missing $KTOR_WASI_HEADER_HANDLE")
-                    val timeoutMs = request.header(KTOR_WASI_HEADER_TIMEOUT_MS)?.toLongOrNull() ?: 25L
-                    val server = netLock.withLock { openTcpServerSockets[handle] }
-                        ?: return@mapServiceError WasmtimeHttpResponse(204)
-                    when (val result = server.accept(timeoutMs)) {
-                        is WasmtimeReceiveResult.Value -> {
-                            val child = result.value
-                            val childHandle = netLock.withLock {
-                                val id = nextNetHandle++
-                                openTcpSockets[id] = child
-                                id
-                            }
-                            WasmtimeHttpResponse(
-                                statusCode = 200,
-                                headers = listOf(
-                                    WasmtimeHttpHeader(KTOR_WASI_HEADER_HANDLE, childHandle.toString()),
-                                    WasmtimeHttpHeader(KTOR_WASI_HEADER_LOCAL_HOST, child.localAddress.host),
-                                    WasmtimeHttpHeader(KTOR_WASI_HEADER_LOCAL_PORT, child.localAddress.port.toString()),
-                                    WasmtimeHttpHeader(KTOR_WASI_HEADER_REMOTE_HOST, child.remoteAddress.host),
-                                    WasmtimeHttpHeader(KTOR_WASI_HEADER_REMOTE_PORT, child.remoteAddress.port.toString()),
-                                ),
-                            )
-                        }
-                        WasmtimeReceiveResult.Closed -> WasmtimeHttpResponse(204)
-                        WasmtimeReceiveResult.Timeout -> WasmtimeHttpResponse(408)
-                    }
-                }
-
-                "TCP_CLOSE" -> {
-                    val handle = request.header(KTOR_WASI_HEADER_HANDLE)?.toLongOrNull()
-                        ?: return@mapServiceError errorResponse(400, "Missing $KTOR_WASI_HEADER_HANDLE")
-                    val removed = netLock.withLock {
-                        openTcpSockets.remove(handle) to openTcpServerSockets.remove(handle)
-                    }
-                    removed.first?.close()
-                    removed.second?.close()
-                    WasmtimeHttpResponse(204)
-                }
-
-                "UDP_BIND" -> {
-                    val handler = sockets
-                        ?: return@mapServiceError errorResponse(501, "UDP socket capability is not granted")
-                    val localHost = request.header(KTOR_WASI_HEADER_LOCAL_HOST) ?: "0.0.0.0"
-                    val localPort = request.header(KTOR_WASI_HEADER_LOCAL_PORT)?.toIntOrNull() ?: 0
-                    val broadcast = request.header(KTOR_WASI_HEADER_BROADCAST) == "1"
-                    val reuseAddress = request.header(KTOR_WASI_HEADER_REUSE_ADDRESS) == "1"
-                    val udp = handler.bindUdp(localHost, localPort, broadcast, reuseAddress)
-                    val handle = netLock.withLock {
-                        val id = nextNetHandle++
-                        openUdpSockets[id] = udp
-                        id
-                    }
-                    WasmtimeHttpResponse(
-                        statusCode = 200,
-                        headers = listOf(
-                            WasmtimeHttpHeader(KTOR_WASI_HEADER_HANDLE, handle.toString()),
-                            WasmtimeHttpHeader(KTOR_WASI_HEADER_LOCAL_HOST, udp.localAddress.host),
-                            WasmtimeHttpHeader(KTOR_WASI_HEADER_LOCAL_PORT, udp.localAddress.port.toString()),
-                        ),
-                    )
-                }
-
-                "UDP_CONNECT" -> {
-                    val handler = sockets
-                        ?: return@mapServiceError errorResponse(501, "UDP socket capability is not granted")
-                    val host = request.header(KTOR_WASI_HEADER_HOST)
-                        ?: return@mapServiceError errorResponse(400, "Missing $KTOR_WASI_HEADER_HOST")
-                    val port = request.header(KTOR_WASI_HEADER_PORT)?.toIntOrNull()
-                        ?: return@mapServiceError errorResponse(400, "Missing $KTOR_WASI_HEADER_PORT")
-                    val localHost = request.header(KTOR_WASI_HEADER_LOCAL_HOST)
-                    val localPort = request.header(KTOR_WASI_HEADER_LOCAL_PORT)?.toIntOrNull() ?: 0
-                    val broadcast = request.header(KTOR_WASI_HEADER_BROADCAST) == "1"
-                    val reuseAddress = request.header(KTOR_WASI_HEADER_REUSE_ADDRESS) == "1"
-                    val udp = handler.connectUdp(host, port, localHost, localPort, broadcast, reuseAddress)
-                    val handle = netLock.withLock {
-                        val id = nextNetHandle++
-                        openUdpSockets[id] = udp
-                        id
-                    }
-                    WasmtimeHttpResponse(
-                        statusCode = 200,
-                        headers = buildList {
-                            add(WasmtimeHttpHeader(KTOR_WASI_HEADER_HANDLE, handle.toString()))
-                            add(WasmtimeHttpHeader(KTOR_WASI_HEADER_LOCAL_HOST, udp.localAddress.host))
-                            add(WasmtimeHttpHeader(KTOR_WASI_HEADER_LOCAL_PORT, udp.localAddress.port.toString()))
-                            udp.remoteAddress?.let { remote ->
-                                add(WasmtimeHttpHeader(KTOR_WASI_HEADER_REMOTE_HOST, remote.host))
-                                add(WasmtimeHttpHeader(KTOR_WASI_HEADER_REMOTE_PORT, remote.port.toString()))
-                            }
-                        },
-                    )
-                }
-
-                "UDP_SEND" -> {
-                    val handle = request.header(KTOR_WASI_HEADER_HANDLE)?.toLongOrNull()
-                        ?: return@mapServiceError errorResponse(400, "Missing $KTOR_WASI_HEADER_HANDLE")
-                    val host = request.header(KTOR_WASI_HEADER_HOST)
-                        ?: return@mapServiceError errorResponse(400, "Missing $KTOR_WASI_HEADER_HOST")
-                    val port = request.header(KTOR_WASI_HEADER_PORT)?.toIntOrNull()
-                        ?: return@mapServiceError errorResponse(400, "Missing $KTOR_WASI_HEADER_PORT")
-                    val udp = netLock.withLock { openUdpSockets[handle] }
-                        ?: return@mapServiceError errorResponse(404, "UDP socket handle $handle not found")
-                    udp.send(host, port, request.body)
-                    WasmtimeHttpResponse(204)
-                }
-
-                "UDP_RECEIVE" -> {
-                    val handle = request.header(KTOR_WASI_HEADER_HANDLE)?.toLongOrNull()
-                        ?: return@mapServiceError errorResponse(400, "Missing $KTOR_WASI_HEADER_HANDLE")
-                    val timeoutMs = request.header(KTOR_WASI_HEADER_TIMEOUT_MS)?.toLongOrNull() ?: 25L
-                    val udp = netLock.withLock { openUdpSockets[handle] }
-                        ?: return@mapServiceError WasmtimeHttpResponse(204)
-                    when (val result = udp.receive(timeoutMs)) {
-                        is WasmtimeReceiveResult.Value -> {
-                            val dgram = result.value
-                            WasmtimeHttpResponse(
-                                statusCode = 200,
-                                headers = listOf(
-                                    WasmtimeHttpHeader(KTOR_WASI_HEADER_HOST, dgram.host),
-                                    WasmtimeHttpHeader(KTOR_WASI_HEADER_PORT, dgram.port.toString()),
-                                ),
-                                body = dgram.data,
-                            )
-                        }
-                        WasmtimeReceiveResult.Closed -> WasmtimeHttpResponse(204)
-                        WasmtimeReceiveResult.Timeout -> WasmtimeHttpResponse(408)
-                    }
-                }
-
-                "UDP_CLOSE" -> {
-                    val handle = request.header(KTOR_WASI_HEADER_HANDLE)?.toLongOrNull()
-                        ?: return@mapServiceError errorResponse(400, "Missing $KTOR_WASI_HEADER_HANDLE")
-                    val udp = netLock.withLock { openUdpSockets.remove(handle) }
-                    udp?.close()
-                    WasmtimeHttpResponse(204)
-                }
-
+                "TCP_CONNECT" -> handleTcpConnect(request)
+                "TCP_READ" -> handleTcpRead(request)
+                "TCP_WRITE" -> handleTcpWrite(request)
+                "TCP_BIND" -> handleTcpBind(request)
+                "TCP_ACCEPT" -> handleTcpAccept(request)
+                "TCP_CLOSE" -> handleTcpClose(request)
+                "UDP_BIND" -> handleUdpBind(request)
+                "UDP_CONNECT" -> handleUdpConnect(request)
+                "UDP_SEND" -> handleUdpSend(request)
+                "UDP_RECEIVE" -> handleUdpReceive(request)
+                "UDP_CLOSE" -> handleUdpClose(request)
                 else -> WasmtimeHttpResponse(405)
             }
         }
+
+    private suspend fun handleTcpConnect(request: WasmtimeHttpRequest): WasmtimeHttpResponse {
+        val handler = sockets
+            ?: return errorResponse(501, "TCP socket capability is not granted")
+        val host = request.header(KTOR_WASI_HEADER_HOST)
+            ?: return errorResponse(400, "Missing $KTOR_WASI_HEADER_HOST")
+        val port = request.header(KTOR_WASI_HEADER_PORT)?.toIntOrNull()
+            ?: return errorResponse(400, "Missing $KTOR_WASI_HEADER_PORT")
+        val timeoutMs = request.header(KTOR_WASI_HEADER_TIMEOUT_MS)?.toLongOrNull()
+        val noDelay = request.header(KTOR_WASI_HEADER_NO_DELAY) != "0"
+        val keepAlive = request.header(KTOR_WASI_HEADER_KEEP_ALIVE)?.let { it != "0" }
+        if (withStateLock { closed }) {
+            return errorResponse(503, "Host services are closed")
+        }
+        val socket = handler.connectTcp(host, port, timeoutMs, noDelay, keepAlive)
+        val handle = registerOrClose(
+            resource = socket,
+            register = {
+                val id = nextNetHandle++
+                openTcpSockets[id] = socket
+                id
+            },
+            closeAsync = { it.close() },
+            closeSyncFallback = { it.closeNow() },
+        ) ?: return errorResponse(503, "Host services are closed")
+        return WasmtimeHttpResponse(
+            statusCode = 200,
+            headers = listOf(
+                WasmtimeHttpHeader(KTOR_WASI_HEADER_HANDLE, handle.toString()),
+                WasmtimeHttpHeader(KTOR_WASI_HEADER_LOCAL_HOST, socket.localAddress.host),
+                WasmtimeHttpHeader(KTOR_WASI_HEADER_LOCAL_PORT, socket.localAddress.port.toString()),
+                WasmtimeHttpHeader(KTOR_WASI_HEADER_REMOTE_HOST, socket.remoteAddress.host),
+                WasmtimeHttpHeader(KTOR_WASI_HEADER_REMOTE_PORT, socket.remoteAddress.port.toString()),
+            ),
+        )
+    }
+
+    private suspend fun handleTcpRead(request: WasmtimeHttpRequest): WasmtimeHttpResponse {
+        val handle = request.header(KTOR_WASI_HEADER_HANDLE)?.toLongOrNull()
+            ?: return errorResponse(400, "Missing $KTOR_WASI_HEADER_HANDLE")
+        val maxBytes = request.header(KTOR_WASI_HEADER_MAX_BYTES)?.toIntOrNull() ?: 16_384
+        val timeoutMs = request.header(KTOR_WASI_HEADER_TIMEOUT_MS)?.toLongOrNull() ?: 25L
+        val socket = withStateLock { if (closed) null else openTcpSockets[handle] }
+            ?: return WasmtimeHttpResponse(204)
+        return when (val result = socket.read(maxBytes, timeoutMs)) {
+            is WasmtimeReceiveResult.Value -> WasmtimeHttpResponse(206, body = result.value)
+            WasmtimeReceiveResult.Closed -> WasmtimeHttpResponse(204)
+            WasmtimeReceiveResult.Timeout -> WasmtimeHttpResponse(408)
+        }
+    }
+
+    private suspend fun handleTcpWrite(request: WasmtimeHttpRequest): WasmtimeHttpResponse {
+        val handle = request.header(KTOR_WASI_HEADER_HANDLE)?.toLongOrNull()
+            ?: return errorResponse(400, "Missing $KTOR_WASI_HEADER_HANDLE")
+        val socket = withStateLock { if (closed) null else openTcpSockets[handle] }
+            ?: return errorResponse(404, "TCP socket handle $handle not found")
+        socket.write(request.body)
+        return WasmtimeHttpResponse(204)
+    }
+
+    private suspend fun handleTcpBind(request: WasmtimeHttpRequest): WasmtimeHttpResponse {
+        val handler = sockets
+            ?: return errorResponse(501, "TCP socket capability is not granted")
+        val localHost = request.header(KTOR_WASI_HEADER_LOCAL_HOST) ?: "0.0.0.0"
+        val localPort = request.header(KTOR_WASI_HEADER_LOCAL_PORT)?.toIntOrNull() ?: 0
+        val backlog = request.header(KTOR_WASI_HEADER_BACKLOG)?.toIntOrNull() ?: 511
+        val reuseAddress = request.header(KTOR_WASI_HEADER_REUSE_ADDRESS) == "1"
+        if (withStateLock { closed }) {
+            return errorResponse(503, "Host services are closed")
+        }
+        val server = handler.bindTcp(localHost, localPort, backlog, reuseAddress)
+        val handle = registerOrClose(
+            resource = server,
+            register = {
+                val id = nextNetHandle++
+                openTcpServerSockets[id] = server
+                id
+            },
+            closeAsync = { it.close() },
+            closeSyncFallback = { it.closeNow() },
+        ) ?: return errorResponse(503, "Host services are closed")
+        return WasmtimeHttpResponse(
+            statusCode = 200,
+            headers = listOf(
+                WasmtimeHttpHeader(KTOR_WASI_HEADER_HANDLE, handle.toString()),
+                WasmtimeHttpHeader(KTOR_WASI_HEADER_LOCAL_HOST, server.localAddress.host),
+                WasmtimeHttpHeader(KTOR_WASI_HEADER_LOCAL_PORT, server.localAddress.port.toString()),
+            ),
+        )
+    }
+
+    private suspend fun handleTcpAccept(request: WasmtimeHttpRequest): WasmtimeHttpResponse {
+        val handle = request.header(KTOR_WASI_HEADER_HANDLE)?.toLongOrNull()
+            ?: return errorResponse(400, "Missing $KTOR_WASI_HEADER_HANDLE")
+        val timeoutMs = request.header(KTOR_WASI_HEADER_TIMEOUT_MS)?.toLongOrNull() ?: 25L
+        val server = withStateLock { if (closed) null else openTcpServerSockets[handle] }
+            ?: return WasmtimeHttpResponse(204)
+        return when (val result = server.accept(timeoutMs)) {
+            is WasmtimeReceiveResult.Value -> registerAcceptedTcpSocket(result.value)
+            WasmtimeReceiveResult.Closed -> WasmtimeHttpResponse(204)
+            WasmtimeReceiveResult.Timeout -> WasmtimeHttpResponse(408)
+        }
+    }
+
+    private suspend fun registerAcceptedTcpSocket(child: WasmtimeTcpSocket): WasmtimeHttpResponse {
+        val childHandle = registerOrClose(
+            resource = child,
+            register = {
+                val id = nextNetHandle++
+                openTcpSockets[id] = child
+                id
+            },
+            closeAsync = { it.close() },
+            closeSyncFallback = { it.closeNow() },
+        ) ?: return errorResponse(503, "Host services are closed")
+        return WasmtimeHttpResponse(
+            statusCode = 200,
+            headers = listOf(
+                WasmtimeHttpHeader(KTOR_WASI_HEADER_HANDLE, childHandle.toString()),
+                WasmtimeHttpHeader(KTOR_WASI_HEADER_LOCAL_HOST, child.localAddress.host),
+                WasmtimeHttpHeader(KTOR_WASI_HEADER_LOCAL_PORT, child.localAddress.port.toString()),
+                WasmtimeHttpHeader(KTOR_WASI_HEADER_REMOTE_HOST, child.remoteAddress.host),
+                WasmtimeHttpHeader(KTOR_WASI_HEADER_REMOTE_PORT, child.remoteAddress.port.toString()),
+            ),
+        )
+    }
+
+    private suspend fun handleTcpClose(request: WasmtimeHttpRequest): WasmtimeHttpResponse {
+        val handle = request.header(KTOR_WASI_HEADER_HANDLE)?.toLongOrNull()
+            ?: return errorResponse(400, "Missing $KTOR_WASI_HEADER_HANDLE")
+        val removed = withStateLock {
+            openTcpSockets.remove(handle) to openTcpServerSockets.remove(handle)
+        }
+        removed.first?.let { closeSafely(it, { s -> s.close() }, { s -> s.closeNow() }) }
+        removed.second?.let { closeSafely(it, { s -> s.close() }, { s -> s.closeNow() }) }
+        return WasmtimeHttpResponse(204)
+    }
+
+    private suspend fun handleUdpBind(request: WasmtimeHttpRequest): WasmtimeHttpResponse {
+        val handler = sockets
+            ?: return errorResponse(501, "UDP socket capability is not granted")
+        val localHost = request.header(KTOR_WASI_HEADER_LOCAL_HOST) ?: "0.0.0.0"
+        val localPort = request.header(KTOR_WASI_HEADER_LOCAL_PORT)?.toIntOrNull() ?: 0
+        val broadcast = request.header(KTOR_WASI_HEADER_BROADCAST) == "1"
+        val reuseAddress = request.header(KTOR_WASI_HEADER_REUSE_ADDRESS) == "1"
+        if (withStateLock { closed }) {
+            return errorResponse(503, "Host services are closed")
+        }
+        val udp = handler.bindUdp(localHost, localPort, broadcast, reuseAddress)
+        val handle = registerOrClose(
+            resource = udp,
+            register = {
+                val id = nextNetHandle++
+                openUdpSockets[id] = udp
+                id
+            },
+            closeAsync = { it.close() },
+            closeSyncFallback = { it.closeNow() },
+        ) ?: return errorResponse(503, "Host services are closed")
+        return WasmtimeHttpResponse(
+            statusCode = 200,
+            headers = listOf(
+                WasmtimeHttpHeader(KTOR_WASI_HEADER_HANDLE, handle.toString()),
+                WasmtimeHttpHeader(KTOR_WASI_HEADER_LOCAL_HOST, udp.localAddress.host),
+                WasmtimeHttpHeader(KTOR_WASI_HEADER_LOCAL_PORT, udp.localAddress.port.toString()),
+            ),
+        )
+    }
+
+    private suspend fun handleUdpConnect(request: WasmtimeHttpRequest): WasmtimeHttpResponse {
+        val handler = sockets
+            ?: return errorResponse(501, "UDP socket capability is not granted")
+        val host = request.header(KTOR_WASI_HEADER_HOST)
+            ?: return errorResponse(400, "Missing $KTOR_WASI_HEADER_HOST")
+        val port = request.header(KTOR_WASI_HEADER_PORT)?.toIntOrNull()
+            ?: return errorResponse(400, "Missing $KTOR_WASI_HEADER_PORT")
+        val localHost = request.header(KTOR_WASI_HEADER_LOCAL_HOST)
+        val localPort = request.header(KTOR_WASI_HEADER_LOCAL_PORT)?.toIntOrNull() ?: 0
+        val broadcast = request.header(KTOR_WASI_HEADER_BROADCAST) == "1"
+        val reuseAddress = request.header(KTOR_WASI_HEADER_REUSE_ADDRESS) == "1"
+        if (withStateLock { closed }) {
+            return errorResponse(503, "Host services are closed")
+        }
+        val udp = handler.connectUdp(host, port, localHost, localPort, broadcast, reuseAddress)
+        val handle = registerOrClose(
+            resource = udp,
+            register = {
+                val id = nextNetHandle++
+                openUdpSockets[id] = udp
+                id
+            },
+            closeAsync = { it.close() },
+            closeSyncFallback = { it.closeNow() },
+        ) ?: return errorResponse(503, "Host services are closed")
+        return WasmtimeHttpResponse(
+            statusCode = 200,
+            headers = buildList {
+                add(WasmtimeHttpHeader(KTOR_WASI_HEADER_HANDLE, handle.toString()))
+                add(WasmtimeHttpHeader(KTOR_WASI_HEADER_LOCAL_HOST, udp.localAddress.host))
+                add(WasmtimeHttpHeader(KTOR_WASI_HEADER_LOCAL_PORT, udp.localAddress.port.toString()))
+                udp.remoteAddress?.let { remote ->
+                    add(WasmtimeHttpHeader(KTOR_WASI_HEADER_REMOTE_HOST, remote.host))
+                    add(WasmtimeHttpHeader(KTOR_WASI_HEADER_REMOTE_PORT, remote.port.toString()))
+                }
+            },
+        )
+    }
+
+    private suspend fun handleUdpSend(request: WasmtimeHttpRequest): WasmtimeHttpResponse {
+        val handle = request.header(KTOR_WASI_HEADER_HANDLE)?.toLongOrNull()
+            ?: return errorResponse(400, "Missing $KTOR_WASI_HEADER_HANDLE")
+        val host = request.header(KTOR_WASI_HEADER_HOST)
+            ?: return errorResponse(400, "Missing $KTOR_WASI_HEADER_HOST")
+        val port = request.header(KTOR_WASI_HEADER_PORT)?.toIntOrNull()
+            ?: return errorResponse(400, "Missing $KTOR_WASI_HEADER_PORT")
+        val udp = withStateLock { if (closed) null else openUdpSockets[handle] }
+            ?: return errorResponse(404, "UDP socket handle $handle not found")
+        udp.send(host, port, request.body)
+        return WasmtimeHttpResponse(204)
+    }
+
+    private suspend fun handleUdpReceive(request: WasmtimeHttpRequest): WasmtimeHttpResponse {
+        val handle = request.header(KTOR_WASI_HEADER_HANDLE)?.toLongOrNull()
+            ?: return errorResponse(400, "Missing $KTOR_WASI_HEADER_HANDLE")
+        val timeoutMs = request.header(KTOR_WASI_HEADER_TIMEOUT_MS)?.toLongOrNull() ?: 25L
+        val udp = withStateLock { if (closed) null else openUdpSockets[handle] }
+            ?: return WasmtimeHttpResponse(204)
+        return when (val result = udp.receive(timeoutMs)) {
+            is WasmtimeReceiveResult.Value -> {
+                val dgram = result.value
+                WasmtimeHttpResponse(
+                    statusCode = 200,
+                    headers = listOf(
+                        WasmtimeHttpHeader(KTOR_WASI_HEADER_HOST, dgram.host),
+                        WasmtimeHttpHeader(KTOR_WASI_HEADER_PORT, dgram.port.toString()),
+                    ),
+                    body = dgram.data,
+                )
+            }
+            WasmtimeReceiveResult.Closed -> WasmtimeHttpResponse(204)
+            WasmtimeReceiveResult.Timeout -> WasmtimeHttpResponse(408)
+        }
+    }
+
+    private suspend fun handleUdpClose(request: WasmtimeHttpRequest): WasmtimeHttpResponse {
+        val handle = request.header(KTOR_WASI_HEADER_HANDLE)?.toLongOrNull()
+            ?: return errorResponse(400, "Missing $KTOR_WASI_HEADER_HANDLE")
+        val udp = withStateLock { openUdpSockets.remove(handle) }
+        if (udp != null) {
+            closeSafely(udp, { it.close() }, { it.closeNow() })
+        }
+        return WasmtimeHttpResponse(204)
     }
 
     internal suspend fun closeAll() {
-        val streamList = streamLock.withLock {
-            streams.values.toList().also { streams.clear() }
+        withContext(NonCancellable) {
+            val snapshot = takeCloseSnapshot()
+            snapshot.streams.forEach { try { it.close() } catch (_: Throwable) {} }
+            snapshot.ws.forEach { closeSafely(it, { s -> s.close() }, { s -> s.closeNow() }) }
+            snapshot.tcp.forEach { closeSafely(it, { s -> s.close() }, { s -> s.closeNow() }) }
+            snapshot.srv.forEach { closeSafely(it, { s -> s.close() }, { s -> s.closeNow() }) }
+            snapshot.udp.forEach { closeSafely(it, { s -> s.close() }, { s -> s.closeNow() }) }
         }
-        streamList.forEach { try { it.close() } catch (_: Throwable) {} }
-
-        val snapshot = netLock.withLock {
-            val ws = openWebSockets.values.toList().also { openWebSockets.clear() }
-            val tcp = openTcpSockets.values.toList().also { openTcpSockets.clear() }
-            val srv = openTcpServerSockets.values.toList().also { openTcpServerSockets.clear() }
-            val udp = openUdpSockets.values.toList().also { openUdpSockets.clear() }
-            Quad(ws, tcp, srv, udp)
-        }
-        snapshot.a.forEach { try { it.close() } catch (_: Throwable) {} }
-        snapshot.b.forEach { try { it.close() } catch (_: Throwable) {} }
-        snapshot.c.forEach { try { it.close() } catch (_: Throwable) {} }
-        snapshot.d.forEach { try { it.close() } catch (_: Throwable) {} }
     }
 
     internal fun closeSync() {
-        val wsList = openWebSockets.values.toList().also { openWebSockets.clear() }
-        val tcpList = openTcpSockets.values.toList().also { openTcpSockets.clear() }
-        val serverList = openTcpServerSockets.values.toList().also { openTcpServerSockets.clear() }
-        val udpList = openUdpSockets.values.toList().also { openUdpSockets.clear() }
-        val streamList = streams.values.toList().also { streams.clear() }
-        wsList.forEach { try { it.closeNow() } catch (_: Throwable) {} }
-        tcpList.forEach { try { it.closeNow() } catch (_: Throwable) {} }
-        serverList.forEach { try { it.closeNow() } catch (_: Throwable) {} }
-        udpList.forEach { try { it.closeNow() } catch (_: Throwable) {} }
-        streamList.forEach { try { it.close() } catch (_: Throwable) {} }
+        val snapshot = takeCloseSnapshot()
+        snapshot.ws.forEach { try { it.closeNow() } catch (_: Throwable) {} }
+        snapshot.tcp.forEach { try { it.closeNow() } catch (_: Throwable) {} }
+        snapshot.srv.forEach { try { it.closeNow() } catch (_: Throwable) {} }
+        snapshot.udp.forEach { try { it.closeNow() } catch (_: Throwable) {} }
+        snapshot.streams.forEach { try { it.close() } catch (_: Throwable) {} }
     }
+
+    private fun takeCloseSnapshot(): CloseSnapshot = withStateLock {
+        closed = true
+        CloseSnapshot(
+            ws = openWebSockets.values.toList().also { openWebSockets.clear() },
+            tcp = openTcpSockets.values.toList().also { openTcpSockets.clear() },
+            srv = openTcpServerSockets.values.toList().also { openTcpServerSockets.clear() },
+            udp = openUdpSockets.values.toList().also { openUdpSockets.clear() },
+            streams = streams.values.toList().also { streams.clear() },
+        )
+    }
+
+    private class CloseSnapshot(
+        val ws: List<WasmtimeWebSocketSession>,
+        val tcp: List<WasmtimeTcpSocket>,
+        val srv: List<WasmtimeTcpServerSocket>,
+        val udp: List<WasmtimeUdpSocket>,
+        val streams: List<WasmtimeByteStream>,
+    )
 
     private inline fun mapServiceError(block: () -> WasmtimeHttpResponse): WasmtimeHttpResponse =
         try {
@@ -687,8 +833,6 @@ internal class WasmtimeHostServiceRouter(
 
     private fun errorResponse(statusCode: Int, message: String): WasmtimeHttpResponse =
         WasmtimeHttpResponse(statusCode = statusCode, body = message.encodeToByteArray())
-
-    private data class Quad<A, B, C, D>(val a: A, val b: B, val c: C, val d: D)
 
     private suspend fun remoteResource(request: WasmtimeHttpRequest): WasmtimeHttpResponse {
         val registry = remoteResources ?: return WasmtimeHttpResponse(403)
@@ -726,11 +870,27 @@ internal class WasmtimeHostServiceRouter(
     private suspend fun openResource(request: WasmtimeHttpRequest): WasmtimeHttpResponse {
         val provider = resources ?: return WasmtimeHttpResponse(403)
         val name = request.header(RESOURCE_NAME_HEADER) ?: return WasmtimeHttpResponse(400)
+        if (withStateLock { closed }) return WasmtimeHttpResponse(503)
         val stream = provider.open(name) ?: return WasmtimeHttpResponse(404)
-        val handle = streamLock.withLock {
-            val value = nextHandle++
-            streams[value] = stream
-            value
+        val handle = try {
+            coroutineContext.ensureActive()
+            withStateLock {
+                if (closed) null else {
+                    val value = nextHandle++
+                    streams[value] = stream
+                    value
+                }
+            }
+        } catch (failure: Throwable) {
+            withContext(NonCancellable) {
+                try { stream.close() } catch (_: Throwable) {}
+            }
+            throw failure
+        } ?: run {
+            withContext(NonCancellable) {
+                try { stream.close() } catch (_: Throwable) {}
+            }
+            return WasmtimeHttpResponse(503)
         }
         return WasmtimeHttpResponse(200, body = handle.toString().encodeToByteArray())
     }
@@ -739,17 +899,21 @@ internal class WasmtimeHostServiceRouter(
         val handle = request.header(RESOURCE_HANDLE_HEADER)?.toIntOrNull() ?: return WasmtimeHttpResponse(400)
         val maxBytes = request.header(RESOURCE_MAX_BYTES_HEADER)?.toIntOrNull() ?: return WasmtimeHttpResponse(400)
         if (maxBytes <= 0) return WasmtimeHttpResponse(400)
-        return streamLock.withLock {
-            val stream = streams[handle] ?: return@withLock WasmtimeHttpResponse(404)
-            val chunk = stream.read(maxBytes)
-            if (chunk == null) WasmtimeHttpResponse(204) else WasmtimeHttpResponse(206, body = chunk)
-        }
+        val stream = withStateLock { if (closed) null else streams[handle] }
+            ?: return WasmtimeHttpResponse(404)
+        val chunk = stream.read(maxBytes)
+        return if (chunk == null) WasmtimeHttpResponse(204) else WasmtimeHttpResponse(206, body = chunk)
     }
 
     private suspend fun closeResource(request: WasmtimeHttpRequest): WasmtimeHttpResponse {
         val handle = request.header(RESOURCE_HANDLE_HEADER)?.toIntOrNull() ?: return WasmtimeHttpResponse(400)
-        val stream = streamLock.withLock { streams.remove(handle) } ?: return WasmtimeHttpResponse(404)
-        stream.close()
+        val stream = withStateLock { streams.remove(handle) } ?: return WasmtimeHttpResponse(404)
+        withContext(NonCancellable) {
+            try {
+                stream.close()
+            } catch (_: Throwable) {
+            }
+        }
         return WasmtimeHttpResponse(204)
     }
 
@@ -793,12 +957,12 @@ internal const val KTOR_WASI_HEADER_BROADCAST: String = "X-Ktor-Wasi-Broadcast"
 internal const val KTOR_WASI_HEADER_REUSE_ADDRESS: String = "X-Ktor-Wasi-Reuse-Address"
 
 /** Host backing directory mounted at the standard `/extension` guest namespace. */
-public data class WasmtimeExtensionStorage(
-    public val backingPath: String,
-    public val readOnly: Boolean = false,
-    public val maxBytes: Long = 64L * 1024L * 1024L,
-    public val maxEntries: Int = 4_096,
-    public val maxFileBytes: Long = 16L * 1024L * 1024L,
+data class WasmtimeExtensionStorage(
+    val backingPath: String,
+    val readOnly: Boolean = false,
+    val maxBytes: Long = 64L * 1024L * 1024L,
+    val maxEntries: Int = 4_096,
+    val maxFileBytes: Long = 16L * 1024L * 1024L,
 ) {
     init {
         require(backingPath.isNotBlank()) { "backingPath must not be blank" }
@@ -815,18 +979,18 @@ public data class WasmtimeExtensionStorage(
 }
 
 /** Resource descriptor generated by the host Gradle plugin for one packaged extension. */
-public data class WasmtimeBundledExtension(
-    public val id: String,
-    public val name: String,
-    public val version: String,
-    public val apiVersion: Int,
-    public val contract: String,
-    public val wasmResourcePath: String,
-    public val manifestResourcePath: String,
+data class WasmtimeBundledExtension(
+    val id: String,
+    val name: String,
+    val version: String,
+    val apiVersion: Int,
+    val contract: String,
+    val wasmResourcePath: String,
+    val manifestResourcePath: String,
 )
 
 /** Loads the shared runtime from a generated resource manifest. */
-public suspend fun loadWasmtimeBundledRuntime(
+suspend fun loadWasmtimeBundledRuntime(
     manifestResourcePath: String,
     readResource: suspend (path: String) -> ByteArray,
 ): WasmtimeRuntime {
@@ -838,7 +1002,7 @@ public suspend fun loadWasmtimeBundledRuntime(
 }
 
 /** Loads one generated extension descriptor and validates its packaged manifest before instantiation. */
-public suspend fun <T> WasmtimeBundledExtension.load(
+suspend fun <T> WasmtimeBundledExtension.load(
     readResource: suspend (path: String) -> ByteArray,
     runtime: WasmtimeRuntime? = null,
     services: WasmtimeHostServices = WasmtimeHostServices(),
@@ -870,12 +1034,12 @@ public suspend fun <T> WasmtimeBundledExtension.load(
 }
 
 /** Names used by the recommended single extension storage mount. */
-public data class WasmtimeStorageNamespace(
-    public val guestRoot: String = "/extension",
+data class WasmtimeStorageNamespace(
+    val guestRoot: String = "/extension",
 ) {
-    public val persistent: String get() = "$guestRoot/persistent"
-    public val cache: String get() = "$guestRoot/cache"
-    public val temporary: String get() = "$guestRoot/temporary"
+    val persistent: String get() = "$guestRoot/persistent"
+    val cache: String get() = "$guestRoot/cache"
+    val temporary: String get() = "$guestRoot/temporary"
 
     init {
         require(guestRoot.startsWith('/') && guestRoot != "/") { "guestRoot must be an absolute non-root path" }
@@ -886,35 +1050,39 @@ public data class WasmtimeStorageNamespace(
 private const val EXTENSION_ON_LOAD_METHOD: Int = Int.MIN_VALUE
 private const val EXTENSION_ON_UNLOAD_METHOD: Int = Int.MIN_VALUE + 1
 
-public class WasmtimeLoadedExtension<T> internal constructor(
-    public val api: T,
-    public val manifest: WasmtimeExtensionManifest?,
+@OptIn(ExperimentalAtomicApi::class)
+class WasmtimeLoadedExtension<T> internal constructor(
+    val api: T,
+    val manifest: WasmtimeExtensionManifest?,
     private val transport: WasmtimeExtensionTransport,
     private val logger: WasmtimeExtensionLogger?,
 ) : AutoCloseable {
-    private var closed: Boolean = false
+    private val shuttingDown = AtomicInt(0)
+    private val closed = AtomicInt(0)
 
     /** Whether this loaded backend can keep guest-owned resource handles alive across calls. */
-    public val supportsPersistentResources: Boolean
+    val supportsPersistentResources: Boolean
         get() = transport.supportsPersistentResources
 
     /** Wraps an opaque handle returned by the guest. */
-    public fun remoteResource(handle: Long): WasmtimeRemoteResource =
+    fun remoteResource(handle: Long): WasmtimeRemoteResource =
         WasmtimeRemoteResource(transport, handle)
 
     /** Wraps a guest handle registered as a standard callback resource. */
-    public fun remoteCallback(handle: Long): WasmtimeRemoteCallback =
+    fun remoteCallback(handle: Long): WasmtimeRemoteCallback =
         WasmtimeRemoteCallback(transport, handle)
 
     /** Wraps a guest handle registered as a standard pull-stream resource. */
-    public fun remoteStream(handle: Long): WasmtimeRemoteStream =
+    fun remoteStream(handle: Long): WasmtimeRemoteStream =
         WasmtimeRemoteStream(transport, handle)
 
     /** Runs the guest `onUnload()` lifecycle hook, then releases the transport. */
-    public suspend fun shutdown() {
-        if (closed) return
+    suspend fun shutdown() {
+        if (closed.load() != 0 || !shuttingDown.compareAndSet(0, 1)) return
         try {
             transport.invoke(EXTENSION_ON_UNLOAD_METHOD)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (failure: Throwable) {
             logger?.log(
                 WasmtimeExtensionLogEvent(
@@ -925,20 +1093,22 @@ public class WasmtimeLoadedExtension<T> internal constructor(
                 )
             )
         } finally {
-            if (transport is WasmtimeServiceAwareTransport) {
-                try {
-                    transport.closeHostServices()
-                } catch (_: Throwable) {
+            withContext(NonCancellable) {
+                if (transport is WasmtimeServiceAwareTransport) {
+                    try {
+                        transport.closeHostServices()
+                    } catch (_: Throwable) {
+                    }
                 }
+                close()
             }
-            close()
         }
     }
 
     /** Immediately releases the Wasm transport without suspending. */
     override fun close() {
-        if (closed) return
-        closed = true
+        shuttingDown.store(1)
+        if (!closed.compareAndSet(0, 1)) return
         transport.close()
         logger?.log(
             WasmtimeExtensionLogEvent(
@@ -979,7 +1149,7 @@ private fun validateWasmtimeExtensionCapabilities(
  *
  * Generated host code can pass `::MyContractWasmtimeProxy` as [proxyFactory].
  */
-public suspend fun <T> loadWasmtimeExtension(
+suspend fun <T> loadWasmtimeExtension(
     wasm: ByteArray,
     runtime: WasmtimeRuntime? = null,
     manifest: WasmtimeExtensionManifest? = null,
@@ -1029,7 +1199,7 @@ public suspend fun <T> loadWasmtimeExtension(
 }
 
 /** Test helper that guarantees the extension transport is closed after [block]. */
-public suspend fun <T, R> withWasmtimeExtension(
+suspend fun <T, R> withWasmtimeExtension(
     wasm: ByteArray,
     runtime: WasmtimeRuntime? = null,
     manifest: WasmtimeExtensionManifest? = null,
@@ -1049,31 +1219,35 @@ public suspend fun <T, R> withWasmtimeExtension(
     return try {
         block(loaded.api)
     } finally {
-        loaded.shutdown()
+        try {
+            loaded.shutdown()
+        } finally {
+            loaded.close()
+        }
     }
 }
 
 /** Pull-based byte stream for large host-side payloads. */
-public class WasmtimeByteStream internal constructor(
+class WasmtimeByteStream internal constructor(
     private val readChunk: suspend (maxBytes: Int) -> ByteArray?,
     private val closeAction: () -> Unit = {},
 ) {
-    public suspend fun read(maxBytes: Int = 64 * 1024): ByteArray? {
+    suspend fun read(maxBytes: Int = 64 * 1024): ByteArray? {
         require(maxBytes > 0) { "maxBytes must be positive" }
         return readChunk(maxBytes)
     }
 
-    public fun close() { closeAction() }
+    fun close() { closeAction() }
 }
 
 /** Creates a host resource stream whose data is requested lazily in bounded chunks by the guest. */
-public fun wasmtimeByteStream(
+fun wasmtimeByteStream(
     readChunk: suspend (maxBytes: Int) -> ByteArray?,
     close: () -> Unit = {},
 ): WasmtimeByteStream = WasmtimeByteStream(readChunk, close)
 
 /** Creates a chunked stream over existing bytes. Useful for adapters while avoiding giant downstream copies. */
-public fun ByteArray.asWasmtimeByteStream(): WasmtimeByteStream {
+fun ByteArray.asWasmtimeByteStream(): WasmtimeByteStream {
     var offset = 0
     return WasmtimeByteStream(readChunk = { maxBytes ->
         if (offset >= size) null else {

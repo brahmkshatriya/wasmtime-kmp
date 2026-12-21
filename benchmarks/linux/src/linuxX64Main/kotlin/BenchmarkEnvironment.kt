@@ -3,6 +3,7 @@ package dev.brahmkshatriya.wasmtime.benchmark
 import dev.brahmkshatriya.wasmtime.Wasmtime
 import dev.brahmkshatriya.wasmtime.WasmtimeHttpHandler
 import dev.brahmkshatriya.wasmtime.WasmtimeHttpHeader
+import dev.brahmkshatriya.wasmtime.WasmtimeHttpRequest
 import dev.brahmkshatriya.wasmtime.WasmtimeHttpResponse
 import dev.brahmkshatriya.wasmtime.WasmtimeLimits
 import dev.brahmkshatriya.wasmtime.WasmtimeStorage
@@ -104,31 +105,38 @@ private fun benchmarkHttpHandler(client: HttpClient): WasmtimeHttpHandler = Wasm
             WasmtimeHttpResponse(statusCode = 200, body = ByteArray(size) { 7 })
         }
 
-        else -> {
-            val response = client.request(request.url) {
-                method = HttpMethod(request.method)
-                headers {
-                    request.headers.forEach { header ->
-                        if (!header.name.equals(HttpHeaders.ContentLength, true) &&
-                            !header.name.equals(HttpHeaders.TransferEncoding, true) &&
-                            !header.name.equals(HttpHeaders.Host, true)
-                        ) {
-                            append(header.name, header.value)
-                        }
-                    }
-                }
-                if (request.body.isNotEmpty()) setBody(request.body)
-            }
-            WasmtimeHttpResponse(
-                statusCode = response.status.value,
-                headers = response.headers.entries().flatMap { (name, values) ->
-                    values.map { value -> WasmtimeHttpHeader(name, value) }
-                },
-                body = response.bodyAsBytes(),
-            )
-        }
+        else -> executeBenchmarkHttpRequest(client, request)
     }
 }
+
+private suspend fun executeBenchmarkHttpRequest(
+    client: HttpClient,
+    request: WasmtimeHttpRequest,
+): WasmtimeHttpResponse {
+    val response = client.request(request.url) {
+        method = HttpMethod(request.method)
+        headers {
+            request.headers.forEach { header ->
+                if (isForwardableBenchmarkHeader(header.name)) {
+                    append(header.name, header.value)
+                }
+            }
+        }
+        if (request.body.isNotEmpty()) setBody(request.body)
+    }
+    return WasmtimeHttpResponse(
+        statusCode = response.status.value,
+        headers = response.headers.entries().flatMap { entry ->
+            entry.value.map { value -> WasmtimeHttpHeader(entry.key, value) }
+        },
+        body = response.bodyAsBytes(),
+    )
+}
+
+private fun isForwardableBenchmarkHeader(name: String): Boolean =
+    !name.equals(HttpHeaders.ContentLength, true) &&
+        !name.equals(HttpHeaders.TransferEncoding, true) &&
+        !name.equals(HttpHeaders.Host, true)
 
 private fun readBytes(path: String): ByteArray =
     SystemFileSystem.source(Path(path)).buffered().use { it.readByteArray() }

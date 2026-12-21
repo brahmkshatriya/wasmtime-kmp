@@ -1,4 +1,4 @@
-@file:OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+@file:OptIn(ExperimentalSerializationApi::class)
 
 package dev.brahmkshatriya.wasmtime.demo
 
@@ -41,9 +41,13 @@ import io.ktor.client.statement.bodyAsChannel
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpMethod
 import io.ktor.utils.io.readBuffer
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.withContext
 import kotlinx.io.readByteArray
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.cbor.Cbor
 import kotlinx.serialization.decodeFromByteArray
 import kotlinx.serialization.encodeToByteArray
@@ -121,8 +125,8 @@ private fun demoHttpHandler(): WasmtimeHttpHandler = WasmtimeHttpHandler { reque
 
     WasmtimeHttpResponse(
         statusCode = response.status.value,
-        headers = response.headers.entries().flatMap { (name, values) ->
-            values.map { value -> WasmtimeHttpHeader(name, value) }
+        headers = response.headers.entries().flatMap { entry ->
+            entry.value.map { value -> WasmtimeHttpHeader(entry.key, value) }
         },
         body = responseBody,
     )
@@ -148,7 +152,6 @@ private val demoLogger = WasmtimeExtensionLogger { event ->
 }
 
 class DemoExtensionSession internal constructor(
-    val plugin: DemoPlugin,
     private val loaded: WasmtimeLoadedExtension<MusicExtensionClient>,
     private val settingsHandle: Long,
     private val messageHandle: Long,
@@ -163,11 +166,26 @@ class DemoExtensionSession internal constructor(
     }
 
     suspend fun shutdown() {
+        cleanupExtensionSession(loaded, settingsHandle, messageHandle)
+    }
+}
+
+private suspend fun cleanupExtensionSession(
+    loaded: WasmtimeLoadedExtension<MusicExtensionClient>?,
+    settingsHandle: Long,
+    messageHandle: Long?,
+) {
+    withContext(NonCancellable) {
         try {
-            loaded.shutdown()
+            loaded?.shutdown()
         } finally {
-            demoRemoteResources.release(settingsHandle)
-            demoRemoteResources.release(messageHandle)
+            try {
+                demoRemoteResources.release(settingsHandle)
+            } finally {
+                if (messageHandle != null) {
+                    demoRemoteResources.release(messageHandle)
+                }
+            }
         }
     }
 }
@@ -208,15 +226,16 @@ suspend fun loadPlugin(plugin: DemoPlugin, storageRoot: String): DemoExtensionSe
         }
         cbor.encodeToByteArray(response)
     }
-    val messageHandle = demoRemoteResources.registerCallback { payload ->
-        val message = cbor.decodeFromByteArray<ExtensionMessage>(payload)
-        messages += message
-        println("extension message [${plugin.id}]: ${message.text}")
-        ByteArray(0)
-    }
 
+    var messageHandle: Long? = null
     var loaded: WasmtimeLoadedExtension<MusicExtensionClient>? = null
     try {
+        messageHandle = demoRemoteResources.registerCallback { payload ->
+            val message = cbor.decodeFromByteArray<ExtensionMessage>(payload)
+            messages += message
+            println("extension message [${plugin.id}]: ${message.text}")
+            ByteArray(0)
+        }
         loaded = plugin.artifact.load(
             readResource = Res::readBytes,
             runtime = loadPluginRuntime(),
@@ -235,11 +254,9 @@ suspend fun loadPlugin(plugin: DemoPlugin, storageRoot: String): DemoExtensionSe
         loaded.api.setSettings(settingsHandle)
         loaded.api.setMessageFlow(messageHandle)
         loaded.api.onInitialize()
-        return DemoExtensionSession(plugin, loaded, settingsHandle, messageHandle, messages)
+        return DemoExtensionSession(loaded, settingsHandle, messageHandle, messages)
     } catch (failure: Throwable) {
-        loaded?.shutdown()
-        demoRemoteResources.release(settingsHandle)
-        demoRemoteResources.release(messageHandle)
+        cleanupExtensionSession(loaded, settingsHandle, messageHandle)
         throw failure
     }
 }
@@ -270,7 +287,9 @@ suspend fun loadHomePreview(plugin: DemoPlugin, storageRoot: String): LoadedHome
                 messages = session.messages.toList(),
             )
         } finally {
-            feed.close()
+            withContext(NonCancellable) {
+                feed.close()
+            }
         }
     } finally {
         session.shutdown()
@@ -298,7 +317,9 @@ suspend fun runDemoExtensionSmoke(storageRoot: String) {
                     "home feed second page is invalid"
                 }
             } finally {
-                feed.close()
+                withContext(NonCancellable) {
+                    feed.close()
+                }
             }
 
             val trackId = if (plugin.id == "plugin1") 1 else 2
@@ -328,7 +349,14 @@ suspend fun runDemoExtensionSmoke(storageRoot: String) {
             }
             check(session.api.credentialAvailable()) { "host-owned credential was not injected" }
 
-            val failure = runCatching { session.api.failForTest() }.exceptionOrNull()
+            val failure = try {
+                session.api.failForTest()
+                null
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Throwable) {
+                failure
+            }
             check(failure is WasmtimeExtensionException) {
                 "expected structured WasmtimeExtensionException, got ${failure?.let { it::class.simpleName }}"
             }

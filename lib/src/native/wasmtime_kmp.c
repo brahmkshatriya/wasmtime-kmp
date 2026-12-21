@@ -78,6 +78,7 @@ struct wasmtime_kmp_instance {
     size_t linked_instance_capacity;
     wasmtime_kmp_module_t *module_owner;
     uint64_t max_execution_millis;
+    int ticker_enabled;
     wasmtime_kmp_http_handler_t http_handler;
     wasmtime_kmp_host_imports_t host_imports;
     wasmtime_kmp_host_function_env_t **host_function_envs;
@@ -1619,6 +1620,7 @@ static int instantiate_linked_module(
 
     wasmtime_instance_t runtime_instance;
     wasm_trap_t *trap = NULL;
+    reset_execution_deadline(instance);
     if (instance->has_async_http) {
         wasmtime_call_future_t *future = wasmtime_linker_instantiate_async(
             instance->linker,
@@ -1721,11 +1723,13 @@ wasmtime_kmp_instance_t *wasmtime_kmp_instantiate_with_runtime_and_imports(
     out->module_owner = module;
     out->max_execution_millis = limits->max_execution_millis > 0
         ? (uint64_t) limits->max_execution_millis : 0;
-    if (out->max_execution_millis > 0 && module->epoch_interruption_enabled
-        && !wasmtime_kmp_module_enable_ticker(module)) {
-        set_error(error_out, copy_cstr("failed to start Wasmtime execution deadline ticker"));
-        wasmtime_kmp_close(out);
-        return NULL;
+    if (out->max_execution_millis > 0 && module->epoch_interruption_enabled) {
+        if (!wasmtime_kmp_module_enable_ticker(module)) {
+            set_error(error_out, copy_cstr("failed to start Wasmtime execution deadline ticker"));
+            wasmtime_kmp_close(out);
+            return NULL;
+        }
+        out->ticker_enabled = 1;
     }
     if (http_handler != NULL) {
         out->http_handler = *http_handler;
@@ -1796,6 +1800,7 @@ wasmtime_kmp_instance_t *wasmtime_kmp_instantiate_with_runtime_and_imports(
 
     if (!module->has_imports) {
         wasm_trap_t *trap = NULL;
+        reset_execution_deadline(out);
         error = wasmtime_instance_new(
             context,
             module->module,
@@ -1882,6 +1887,7 @@ wasmtime_kmp_instance_t *wasmtime_kmp_instantiate_with_runtime_and_imports(
     }
 
     wasm_trap_t *trap = NULL;
+    reset_execution_deadline(out);
     if (out->has_async_http) {
         wasmtime_call_future_t *future = wasmtime_linker_instantiate_async(
             out->linker, context, module->module, &out->instance, &trap, &error
@@ -2948,8 +2954,7 @@ static void wasmtime_kmp_instance_destroy(wasmtime_kmp_instance_t *instance) {
     if (instance->wasi != NULL) wasmtime_kmp_wasi_lite_delete(instance->wasi);
     if (instance->store != NULL) wasmtime_store_delete(instance->store);
     if (instance->module_owner != NULL) {
-        if (instance->max_execution_millis > 0
-            && instance->module_owner->epoch_interruption_enabled) {
+        if (instance->ticker_enabled) {
             wasmtime_kmp_module_disable_ticker(instance->module_owner);
         }
         wasmtime_kmp_module_release(instance->module_owner);

@@ -28,7 +28,10 @@ kotlin {
 
     android {
         namespace = "dev.brahmkshatriya.wasmtime.demo.client"
-        compileSdk = libs.versions.compileSdk.get().toInt()
+        compileSdk {
+            val parts = libs.versions.compileSdk.get().split('.').map(String::toInt)
+            version = release(parts[0]) { minorApiLevel = parts[1] }
+        }
         minSdk = 24
     }
 
@@ -54,26 +57,26 @@ kotlin {
             implementation(projects.demo.shared)
             implementation(libs.kotlin.coroutines.core)
             implementation(libs.kotlin.serialization.json)
-            implementation("io.ktor:ktor-client-core:3.6.2")
+            implementation(libs.ktor.client.core)
         }
         androidMain.dependencies {
             implementation(libs.bundles.compose.android)
-            implementation("io.ktor:ktor-client-okhttp:3.6.2")
+            implementation(libs.ktor.client.okhttp)
         }
         desktopNativeMain.dependencies {
             implementation(libs.bundles.compose.native)
             implementation(libs.compose.native.desktop)
         }
         linuxMain.dependencies {
-            implementation("io.ktor:ktor-client-curl:3.6.2")
+            implementation(libs.ktor.client.curl)
         }
         jvmMain.dependencies {
             implementation(libs.bundles.compose.android)
-            implementation("io.ktor:ktor-client-okhttp:3.6.2")
+            implementation(libs.ktor.client.okhttp)
         }
         wasmJsMain.dependencies {
             implementation(libs.bundles.compose.android)
-            implementation("io.ktor:ktor-client-js:3.6.2")
+            implementation(libs.ktor.client.js)
         }
     }
 }

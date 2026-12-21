@@ -1,4 +1,4 @@
-@file:OptIn(kotlinx.cinterop.ExperimentalForeignApi::class)
+@file:OptIn(ExperimentalForeignApi::class)
 
 package dev.brahmkshatriya.wasmtime
 
@@ -16,6 +16,7 @@ import kotlinx.cinterop.ByteVar
 import kotlinx.cinterop.CPointer
 import kotlinx.cinterop.CPointerVar
 import kotlinx.cinterop.COpaquePointer
+import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.IntVar
 import kotlinx.cinterop.StableRef
 import kotlinx.cinterop.UByteVar
@@ -64,6 +65,56 @@ internal actual fun createPlatformWasmtimeModule(
     return NativeWasmtimeModule(handle)
 }
 
+private class NativeInstanceConfig(
+    val limits: CPointer<wasmtime_kmp_limits_t>,
+    val httpHandler: CPointer<wasmtime_kmp_http_handler_t>?,
+    val storage: CPointer<wasmtime_kmp_storage_t>?,
+    val runtime: CPointer<wasmtime_kmp_linked_module_t>?,
+    val runtimeCount: ULong,
+    val functions: CPointer<wasmtime_kmp_host_function_t>?,
+    val functionCount: ULong,
+    val imports: CPointer<wasmtime_kmp_host_imports_t>?,
+)
+
+private inline fun <T> MemScope.withNativeInstanceConfig(
+    limits: WasmtimeLimits,
+    httpBridge: NativeHttpBridge?,
+    storage: WasmtimeStorage?,
+    runtime: WasmtimeRuntime?,
+    imports: WasmtimeImports,
+    block: (NativeInstanceConfig) -> T,
+): T {
+    val nativeLimits = alloc<wasmtime_kmp_limits_t>()
+    nativeLimits.max_memory_bytes = limits.maxMemoryBytes
+    nativeLimits.fuel = limits.fuel.toULong()
+    nativeLimits.max_execution_millis = limits.maxExecutionMillis
+    nativeLimits.max_table_elements = limits.maxTableElements
+    nativeLimits.max_host_call_bytes = limits.maxHostCallBytes.toLong()
+    nativeLimits.max_output_bytes = limits.maxOutputBytes
+    nativeLimits.max_http_response_bytes = limits.maxHttpResponseBytes.toLong()
+    nativeLimits.max_wasi_poll_millis = limits.maxWasiPollMillis
+    return withNativeHttpHandler(httpBridge) { nativeHttpHandler ->
+        withNativeStorage(storage) { nativeStorage ->
+            withNativeRuntime(runtime) { nativeRuntime, nativeRuntimeCount ->
+                withNativeImports(imports) { nativeFunctions, nativeFunctionCount, nativeImports ->
+                    block(
+                        NativeInstanceConfig(
+                            limits = nativeLimits.ptr,
+                            httpHandler = nativeHttpHandler,
+                            storage = nativeStorage,
+                            runtime = nativeRuntime,
+                            runtimeCount = nativeRuntimeCount,
+                            functions = nativeFunctions,
+                            functionCount = nativeFunctionCount,
+                            imports = nativeImports,
+                        )
+                    )
+                }
+            }
+        }
+    }
+}
+
 internal actual fun createPlatformWasmtimeInstance(
     wasm: ByteArray,
     limits: WasmtimeLimits,
@@ -75,39 +126,24 @@ internal actual fun createPlatformWasmtimeInstance(
     val httpBridge = httpHandler?.let { NativeHttpBridge(it, limits.maxHttpResponseBytes) }
     val handle = wasm.usePinned { pinned ->
         memScoped {
-            val nativeLimits = alloc<wasmtime_kmp_limits_t>()
-            nativeLimits.max_memory_bytes = limits.maxMemoryBytes
-            nativeLimits.fuel = limits.fuel.toULong()
-            nativeLimits.max_execution_millis = limits.maxExecutionMillis
-            nativeLimits.max_table_elements = limits.maxTableElements
-            nativeLimits.max_host_call_bytes = limits.maxHostCallBytes.toLong()
-            nativeLimits.max_output_bytes = limits.maxOutputBytes
-            nativeLimits.max_http_response_bytes = limits.maxHttpResponseBytes.toLong()
-            nativeLimits.max_wasi_poll_millis = limits.maxWasiPollMillis
             val error = alloc<CPointerVar<ByteVar>>()
             error.value = null
-            withNativeHttpHandler(httpBridge) { nativeHttpHandler ->
-                withNativeStorage(storage) { nativeStorage ->
-                    withNativeRuntime(runtime) { nativeRuntime, nativeRuntimeCount ->
-                        withNativeImports(imports) { nativeFunctions, nativeFunctionCount, nativeImports ->
-                            val loaded = wasmtime_kmp_load_with_runtime_and_imports(
-                                pinned.addressOf(0).reinterpret(),
-                                wasm.size.convert(),
-                                nativeRuntime,
-                                nativeRuntimeCount,
-                                nativeFunctions,
-                                nativeFunctionCount,
-                                nativeImports,
-                                nativeLimits.ptr,
-                                nativeHttpHandler,
-                                nativeStorage,
-                                error.ptr,
-                            )
-                            if (loaded == null) throwWasmtimeError(error.value)
-                            loaded
-                        }
-                    }
-                }
+            withNativeInstanceConfig(limits, httpBridge, storage, runtime, imports) { config ->
+                val loaded = wasmtime_kmp_load_with_runtime_and_imports(
+                    pinned.addressOf(0).reinterpret(),
+                    wasm.size.convert(),
+                    config.runtime,
+                    config.runtimeCount,
+                    config.functions,
+                    config.functionCount,
+                    config.imports,
+                    config.limits,
+                    config.httpHandler,
+                    config.storage,
+                    error.ptr,
+                )
+                if (loaded == null) throwWasmtimeError(error.value)
+                loaded
             }
         }
     }
@@ -162,38 +198,23 @@ private class NativeWasmtimeModule(
     ): PlatformWasmtimeInstance = handle.withOpen { current ->
         val httpBridge = httpHandler?.let { NativeHttpBridge(it, limits.maxHttpResponseBytes) }
         val instance = memScoped {
-            val nativeLimits = alloc<wasmtime_kmp_limits_t>()
-            nativeLimits.max_memory_bytes = limits.maxMemoryBytes
-            nativeLimits.fuel = limits.fuel.toULong()
-            nativeLimits.max_execution_millis = limits.maxExecutionMillis
-            nativeLimits.max_table_elements = limits.maxTableElements
-            nativeLimits.max_host_call_bytes = limits.maxHostCallBytes.toLong()
-            nativeLimits.max_output_bytes = limits.maxOutputBytes
-            nativeLimits.max_http_response_bytes = limits.maxHttpResponseBytes.toLong()
-            nativeLimits.max_wasi_poll_millis = limits.maxWasiPollMillis
             val error = alloc<CPointerVar<ByteVar>>()
             error.value = null
-            withNativeHttpHandler(httpBridge) { nativeHttpHandler ->
-                withNativeStorage(storage) { nativeStorage ->
-                    withNativeRuntime(runtime) { nativeRuntime, nativeRuntimeCount ->
-                        withNativeImports(imports) { nativeFunctions, nativeFunctionCount, nativeImports ->
-                            val instantiated = wasmtime_kmp_instantiate_with_runtime_and_imports(
-                                current,
-                                nativeRuntime,
-                                nativeRuntimeCount,
-                                nativeFunctions,
-                                nativeFunctionCount,
-                                nativeImports,
-                                nativeLimits.ptr,
-                                nativeHttpHandler,
-                                nativeStorage,
-                                error.ptr,
-                            )
-                            if (instantiated == null) throwWasmtimeError(error.value)
-                            instantiated
-                        }
-                    }
-                }
+            withNativeInstanceConfig(limits, httpBridge, storage, runtime, imports) { config ->
+                val instantiated = wasmtime_kmp_instantiate_with_runtime_and_imports(
+                    current,
+                    config.runtime,
+                    config.runtimeCount,
+                    config.functions,
+                    config.functionCount,
+                    config.imports,
+                    config.limits,
+                    config.httpHandler,
+                    config.storage,
+                    error.ptr,
+                )
+                if (instantiated == null) throwWasmtimeError(error.value)
+                instantiated
             }
         }
         NativeWasmtimeInstance(instance, httpBridge)
@@ -265,13 +286,7 @@ private class NativeWasmtimeFunction(
     override fun call(arguments: List<WasmValue>): List<WasmValue> =
         handle.withOpen { current ->
             memScoped {
-                val nativeArguments =
-                    if (arguments.isEmpty()) null
-                    else allocArray<wasmtime_kmp_value_t>(arguments.size).also { native ->
-                        arguments.forEachIndexed { index, value ->
-                            native[index].setWasmValue(value)
-                        }
-                    }
+                val nativeArguments = allocateNativeArguments(arguments)
                 val nativeResults =
                     if (type.results.isEmpty()) null
                     else allocArray<wasmtime_kmp_value_t>(type.results.size)
@@ -291,6 +306,17 @@ private class NativeWasmtimeFunction(
                 }
             }
         }
+
+    private fun MemScope.allocateNativeArguments(
+        arguments: List<WasmValue>,
+    ): CPointer<wasmtime_kmp_value_t>? {
+        if (arguments.isEmpty()) return null
+        val native = allocArray<wasmtime_kmp_value_t>(arguments.size)
+        arguments.forEachIndexed { index, value ->
+            native[index].setWasmValue(value)
+        }
+        return native
+    }
 
     override fun close() = handle.close(::wasmtime_kmp_func_close)
 }
@@ -761,13 +787,20 @@ private class NativeHttpOperation(
             response.store(encodeBoundedHttpResponse(handler.execute(request), maxHttpResponseBytes))
             state.store(1)
         } catch (_: CancellationException) {
-            state.store(-1)
+            val _ = state.compareAndSet(0, -1)
         } catch (_: Throwable) {
-            state.store(-1)
-        } finally {
+            val _ = state.compareAndSet(0, -1)
+        }
+    }.apply {
+        invokeOnCompletion {
+            val _ = state.compareAndSet(0, -1)
             completion.complete(Unit)
         }
     }
+
+    fun currentState(): Int = state.load()
+
+    fun currentResponse(): EncodedHttpResponse? = response.load()
 
     suspend fun awaitCompletion() = completion.await()
 }
@@ -791,7 +824,6 @@ private fun nativeHttpExecuteStart(
     null
 }
 
-@OptIn(ExperimentalAtomicApi::class)
 private fun nativeHttpExecutePoll(
     userData: COpaquePointer?,
     operationPointer: COpaquePointer?,
@@ -804,10 +836,10 @@ private fun nativeHttpExecutePoll(
     val operation = checkNotNull(operationPointer)
         .asStableRef<NativeHttpOperation>()
         .get()
-    when (operation.state.load()) {
+    when (operation.currentState()) {
         0 -> 0
         1 -> {
-            val response = operation.response.load() ?: return -1
+            val response = operation.currentResponse() ?: return -1
             val nativeMetadata = response.metadata.copyToNativeBuffer() ?: return -1
             val nativeBody = response.body.copyToNativeBuffer()
             if (response.body.isNotEmpty() && nativeBody == null) {
