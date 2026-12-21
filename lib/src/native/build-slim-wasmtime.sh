@@ -209,16 +209,16 @@ opt_level = sys.argv[4]
 compiler_opt = sys.argv[5]
 
 def patch_once(path: Path, old: str, new: str) -> None:
-    text = path.read_text()
+    text = path.read_text(encoding="utf-8")
     if new in text:
         return
     if old not in text:
         raise RuntimeError(f"Expected snippet not found in {path}:\n{old}")
-    path.write_text(text.replace(old, new, 1))
+    path.write_text(text.replace(old, new, 1), encoding="utf-8", newline="\n")
 
 # 1. Root Cargo.toml release profile overrides
 root_toml = root / "Cargo.toml"
-text = root_toml.read_text()
+text = root_toml.read_text(encoding="utf-8")
 if begin in text:
     prefix, rest = text.split(begin, 1)
     _, suffix = rest.split(end, 1)
@@ -247,7 +247,7 @@ opt-level = {copt_toml}
 opt-level = {copt_toml}
 {end}
 '''
-root_toml.write_text(text.rstrip() + "\n" + block)
+root_toml.write_text(text.rstrip() + "\n" + block, encoding="utf-8", newline="\n")
 
 # 2. crates/wasmtime/Cargo.toml: gate pulley-interpreter & wasmtime-cranelift/pulley
 #    behind the `pulley` feature, and propagate `component-model` to cranelift.
