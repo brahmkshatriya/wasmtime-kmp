@@ -9,7 +9,7 @@ NATIVE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 VERSION="${WASMTIME_VERSION:-51.0.0}"
 RUST_VERSION="${WASMTIME_RUST_VERSION:-1.97.0}"
 OPT_LEVEL="${WASMTIME_OPT_LEVEL:-s}"
-COMPILER_OPT_LEVEL="${WASMTIME_COMPILER_OPT_LEVEL:-$OPT_LEVEL}"
+COMPILER_OPT_LEVEL="${WASMTIME_COMPILER_OPT_LEVEL:-3}"
 PARALLEL_COMPILATION="${WASMTIME_FEATURE_PARALLEL_COMPILATION:-ON}"
 UNWIND_TABLES="${WASMTIME_UNWIND_TABLES:-0}"
 DEPS="$NATIVE_DIR/.deps"
@@ -111,13 +111,28 @@ EOF
 create_apple_linker() {
     local sdk="$1"
     local arch="$2"
+    local min_version_flag="${3:-}"
     [[ "$(uname -s)" == "Darwin" ]] || { echo "$sdk builds require macOS/Xcode" >&2; exit 1; }
     local wrapper="$DEPS/toolchains/${sdk}-${arch}-clang"
     mkdir -p "$(dirname "$wrapper")"
-    cat > "$wrapper" <<EOF
+    if [[ -n "$min_version_flag" ]]; then
+        cat > "$wrapper" <<EOF
+#!/usr/bin/env bash
+for arg in "\$@"; do
+    case "\$arg" in
+        -target|--target|--target=*|-m*-version-min=*)
+            exec xcrun --sdk "$sdk" clang -arch "$arch" "\$@"
+            ;;
+    esac
+done
+exec xcrun --sdk "$sdk" clang -arch "$arch" "$min_version_flag" "\$@"
+EOF
+    else
+        cat > "$wrapper" <<EOF
 #!/usr/bin/env bash
 exec xcrun --sdk "$sdk" clang -arch "$arch" "\$@"
 EOF
+    fi
     chmod +x "$wrapper"
     printf '%s\n' "$wrapper"
 }
@@ -506,6 +521,60 @@ patch_once(
     "        FuncKey::ComponentTrampoline(..) | FuncKey::ResourceDropTrampoline => false,\n",
     '        #[cfg(feature = "component-model")]\n        FuncKey::ComponentTrampoline(..) | FuncKey::ResourceDropTrampoline => false,\n',
 )
+
+# 6. crates/c-api/cmake/features.cmake: expose gc-copying (already defined in Cargo.toml)
+capi_features = root / "crates/c-api/cmake/features.cmake"
+patch_once(
+    capi_features,
+    "feature(gc-drc ON)\nfeature(gc-null ON)\n",
+    "feature(gc-drc ON)\nfeature(gc-null ON)\nfeature(gc-copying ON)\n",
+)
+
+# 7. crates/wasmtime/src/runtime/store/gc.rs: when StoreLimiter rejects doubling the GC heap
+#    (e.g. heap > maxMemoryBytes/2), retry with minimal `pages_needed` instead of trapping OOM.
+wt_gc = root / "crates/wasmtime/src/runtime/store/gc.rs"
+patch_once(
+    wt_gc,
+    '''        let pages_needed = bytes_needed.div_ceil(page_size);
+        assert!(pages_needed > 0);
+        let delta_pages_for_alloc = delta_pages_for_alloc.max(pages_needed);
+        assert!(delta_pages_for_alloc > 0);
+
+        // Safety: we pair growing the GC heap with updating its associated
+        // `VMMemoryDefinition` in the `VMStoreContext` immediately
+        // afterwards.
+        unsafe {
+            heap.memory
+                .grow(delta_pages_for_alloc, limiter)
+                .await
+                .context(GcHeapGrowthFailed)?
+                .ok_or(GcHeapGrowthFailed)?;
+        }''',
+    '''        let pages_needed = bytes_needed.div_ceil(page_size);
+        assert!(pages_needed > 0);
+        let mut delta_pages_for_alloc = delta_pages_for_alloc.max(pages_needed);
+        assert!(delta_pages_for_alloc > 0);
+
+        // Safety: we pair growing the GC heap with updating its associated
+        // `VMMemoryDefinition` in the `VMStoreContext` immediately
+        // afterwards.
+        let grown = unsafe {
+            heap.memory
+                .grow(delta_pages_for_alloc, limiter.as_deref_mut())
+                .await
+        };
+        let grown = match grown {
+            Ok(Some(prev)) => Ok(Some(prev)),
+            _ if delta_pages_for_alloc > pages_needed => {
+                delta_pages_for_alloc = pages_needed;
+                unsafe { heap.memory.grow(pages_needed, limiter).await }
+            }
+            other => other,
+        };
+        grown
+            .context(GcHeapGrowthFailed)?
+            .ok_or(GcHeapGrowthFailed)?;''',
+)
 PY
 }
 
@@ -631,7 +700,7 @@ build_target() {
         -DWASMTIME_FEATURE_COMPONENT_MODEL=OFF \
         -DWASMTIME_FEATURE_COMPONENT_MODEL_ASYNC=OFF \
         -DWASMTIME_FEATURE_GC=ON \
-        -DWASMTIME_FEATURE_GC_DRC=ON \
+        -DWASMTIME_FEATURE_GC_COPYING=ON \
         -DWASMTIME_FEATURE_THREADS=OFF \
         -DWASMTIME_FEATURE_PARALLEL_COMPILATION="$PARALLEL_COMPILATION" \
         -DWASMTIME_FEATURE_DISABLE_LOGGING=ON \
@@ -676,13 +745,23 @@ case "${1:-all}" in
             build_target aarch64-macos aarch64-apple-darwin "$linker"
         ;;
     ios-arm64)
-        linker="$(create_apple_linker iphoneos arm64)"
+        linker="$(create_apple_linker iphoneos arm64 -mios-version-min="${IPHONEOS_DEPLOYMENT_TARGET:-15.0}")"
         # Pulley execution still needs the Cranelift feature to translate Wasm
         # into Pulley bytecode. The C bridge forces target=pulley64, so generated
         # guest text is interpreter bytecode rather than executable native code.
+        IPHONEOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-15.0}" \
         WASMTIME_TARGET_CRANELIFT=ON WASMTIME_TARGET_PULLEY=ON \
         WASMTIME_TARGET_CMAKE_ARGS="-DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos -DCMAKE_OSX_ARCHITECTURES=arm64" \
             build_target aarch64-ios aarch64-apple-ios "$linker"
+        ;;
+    ios-simulator-arm64)
+        linker="$(create_apple_linker iphonesimulator arm64 -mios-simulator-version-min="${IPHONEOS_DEPLOYMENT_TARGET:-15.0}")"
+        # Match physical iOS (Pulley bytecode interpreter) so iOS Simulator runs
+        # the same execution backend without requiring JIT entitlements.
+        IPHONEOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-15.0}" \
+        WASMTIME_TARGET_CRANELIFT=ON WASMTIME_TARGET_PULLEY=ON \
+        WASMTIME_TARGET_CMAKE_ARGS="-DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphonesimulator -DCMAKE_OSX_ARCHITECTURES=arm64" \
+            build_target aarch64-ios-sim aarch64-apple-ios-sim "$linker"
         ;;
     android-arm64)
         ndk="${ANDROID_NDK_HOME:-${ANDROID_HOME:-$HOME/Android/Sdk}/ndk/29.0.14206865}"
@@ -704,6 +783,7 @@ case "${1:-all}" in
         "$0" macos-x64
         "$0" macos-arm64
         "$0" ios-arm64
+        "$0" ios-simulator-arm64
         ;;
     desktop-all)
         "$0" linux-x64
@@ -719,7 +799,7 @@ case "${1:-all}" in
         if [[ "$(uname -s)" == "Darwin" ]]; then "$0" apple-all; fi
         ;;
     *)
-        echo "usage: $0 {linux-x64|linux-arm64|windows-x64|macos-x64|macos-arm64|ios-arm64|android-arm64|android-x86_64|android-all|apple-all|desktop-all|all}" >&2
+        echo "usage: $0 {linux-x64|linux-arm64|windows-x64|macos-x64|macos-arm64|ios-arm64|ios-simulator-arm64|android-arm64|android-x86_64|android-all|apple-all|desktop-all|all}" >&2
         exit 2
         ;;
 esac

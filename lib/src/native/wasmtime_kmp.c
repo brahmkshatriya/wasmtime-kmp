@@ -872,7 +872,7 @@ static char *module_cache_file(
 #else
     const char backend = 'n';
 #endif
-    snprintf(file, sizeof(file), "%s-%c-%c.cwasm", hash, backend, epoch_interruption_enabled ? 'e' : 'f');
+    snprintf(file, sizeof(file), "%s-%c-%c-1.cwasm", hash, backend, epoch_interruption_enabled ? 'e' : 'f');
     return cache_path_join(cache_dir, file);
 }
 
@@ -1023,9 +1023,9 @@ static void module_cache_write(const char *path, const wasmtime_module_t *module
             if (n <= 0) break;
             written += (size_t) n;
         }
-        int sync_ok = written == serialized.size && fsync(fd) == 0;
+        int write_ok = written == serialized.size;
         int close_ok = close(fd) == 0;
-        if (sync_ok && close_ok) {
+        if (write_ok && close_ok) {
             if (rename(temporary, path) != 0) unlink(temporary);
         } else {
             unlink(temporary);
@@ -1041,6 +1041,8 @@ static wasmtime_error_t *module_load_or_compile(
     size_t wasm_len,
     const char *cache_dir,
     int epoch_interruption_enabled,
+    int prune_after_write,
+    int *wrote_cache_out,
     wasmtime_module_t **out
 ) {
     char *path = module_cache_file(cache_dir, wasm, wasm_len, epoch_interruption_enabled);
@@ -1051,7 +1053,8 @@ static wasmtime_error_t *module_load_or_compile(
     wasmtime_error_t *error = wasmtime_module_new(engine, wasm, wasm_len, out);
     if (error == NULL && path != NULL) {
         module_cache_write(path, *out);
-        module_cache_prune(cache_dir);
+        if (wrote_cache_out != NULL) *wrote_cache_out = 1;
+        if (prune_after_write) module_cache_prune(cache_dir);
     }
     free(path);
     return error;
@@ -1521,6 +1524,11 @@ static wasmtime_kmp_module_t *wasmtime_kmp_compile_internal(
     wasmtime_config_wasm_exceptions_set(config, true);
     wasmtime_config_consume_fuel_set(config, true);
     wasmtime_config_epoch_interruption_set(config, epoch_interruption_enabled != 0);
+    /* Favor fast cold-compile over heavy Cranelift optimization passes:
+     * host-bound extensions spend their time in I/O and host calls, and
+     * OptLevel::None cuts first-run compilation while keeping backtracking
+     * regalloc so large Kotlin/Wasm functions keep compact stack frames. */
+    wasmtime_config_cranelift_opt_level_set(config, WASMTIME_OPT_LEVEL_NONE);
 #ifdef WASMTIME_KMP_FORCE_PULLEY
     wasmtime_error_t *target_error = wasmtime_config_target_set(config, "pulley64");
     if (target_error != NULL) {
@@ -1564,7 +1572,7 @@ static wasmtime_kmp_module_t *wasmtime_kmp_compile_internal(
     if (out->cache_dir != NULL) module_cache_prune(out->cache_dir);
 
     wasmtime_error_t *error = module_load_or_compile(
-        engine, wasm, wasm_len, out->cache_dir, out->epoch_interruption_enabled, &out->module
+        engine, wasm, wasm_len, out->cache_dir, out->epoch_interruption_enabled, 1, NULL, &out->module
     );
     if (error != NULL) {
         set_error(error_out, error_message(error));
@@ -1597,6 +1605,7 @@ static int instantiate_linked_module(
     wasmtime_context_t *context,
     const wasmtime_kmp_linked_module_t *linked,
     const char *cache_dir,
+    int *wrote_cache_out,
     char **error_out
 ) {
     if (linked == NULL || linked->name == NULL || linked->wasm == NULL || linked->wasm_len == 0) {
@@ -1611,6 +1620,8 @@ static int instantiate_linked_module(
         linked->wasm_len,
         cache_dir,
         instance->module_owner->epoch_interruption_enabled,
+        0,
+        wrote_cache_out,
         &compiled
     );
     if (error != NULL) {
@@ -1872,6 +1883,7 @@ wasmtime_kmp_instance_t *wasmtime_kmp_instantiate_with_runtime_and_imports(
         out->linked_instance_capacity = runtime_module_count;
     }
 
+    int wrote_linked_cache = 0;
     for (size_t index = 0; index < runtime_module_count; index++) {
         if (!instantiate_linked_module(
                 module->engine,
@@ -1879,11 +1891,18 @@ wasmtime_kmp_instance_t *wasmtime_kmp_instantiate_with_runtime_and_imports(
                 context,
                 &runtime_modules[index],
                 module->cache_dir,
+                &wrote_linked_cache,
                 error_out
             )) {
+            if (wrote_linked_cache && module->cache_dir != NULL) {
+                module_cache_prune(module->cache_dir);
+            }
             wasmtime_kmp_close(out);
             return NULL;
         }
+    }
+    if (wrote_linked_cache && module->cache_dir != NULL) {
+        module_cache_prune(module->cache_dir);
     }
 
     wasm_trap_t *trap = NULL;

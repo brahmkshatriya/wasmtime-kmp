@@ -122,3 +122,9 @@ tasks.register("publishWasmtimeIosArm64ToMavenRepository") {
     description = "Publish iOS ARM64 on an Apple Silicon macOS runner."
     dependsOn(":lib:publishIosArm64PublicationToWasmtimeRepository")
 }
+
+tasks.register("publishWasmtimeIosSimulatorArm64ToMavenRepository") {
+    group = "publishing"
+    description = "Publish iOS Simulator ARM64 on an Apple Silicon macOS runner."
+    dependsOn(":lib:publishIosSimulatorArm64PublicationToWasmtimeRepository")
+}

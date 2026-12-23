@@ -274,7 +274,7 @@ Use limits when running untrusted modules or extensions.
 | Linux x64 / ARM64 | Yes |
 | Windows x64 | Yes |
 | macOS x64 / ARM64 | Yes |
-| iOS ARM64 | Yes |
+| iOS ARM64 / Simulator ARM64 | Yes |
 | JVM on Linux x64 / ARM64 | Yes |
 | Browser / WasmJS | Yes |
 

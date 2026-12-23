@@ -23,6 +23,7 @@ val slimWasmtimeLinuxArm64 = project.file("src/native/.deps/slim/aarch64-linux/l
 val slimWasmtimeWindowsX64 = project.file("src/native/.deps/slim/x86_64-windows-gnu/lib/libwasmtime.a")
 val slimWasmtimeMacosArm64 = project.file("src/native/.deps/slim/aarch64-macos/lib/libwasmtime.a")
 val slimWasmtimeIosArm64 = project.file("src/native/.deps/slim/aarch64-ios/lib/libwasmtime.a")
+val slimWasmtimeIosSimulatorArm64 = project.file("src/native/.deps/slim/aarch64-ios-sim/lib/libwasmtime.a")
 val slimWasmtimeAndroidArm64 = project.file("src/native/.deps/slim/aarch64-android/lib/libwasmtime.a")
 val slimWasmtimeAndroidX64 = project.file("src/native/.deps/slim/x86_64-android/lib/libwasmtime.a")
 val wasmtimeVersion = providers.environmentVariable("WASMTIME_VERSION").orElse("51.0.0")
@@ -30,7 +31,7 @@ val wasmtimeRustVersion = providers.environmentVariable("WASMTIME_RUST_VERSION")
 val useFullWasmtime = providers.environmentVariable("WASMTIME_USE_FULL").orElse("0")
 val wasmtimeBash = providers.environmentVariable("WASMTIME_BASH").orElse("bash")
 val wasmtimeOptLevel = providers.environmentVariable("WASMTIME_OPT_LEVEL").orElse("s")
-val wasmtimeCompilerOptLevel = providers.environmentVariable("WASMTIME_COMPILER_OPT_LEVEL").orElse(wasmtimeOptLevel)
+val wasmtimeCompilerOptLevel = providers.environmentVariable("WASMTIME_COMPILER_OPT_LEVEL").orElse("3")
 val wasmtimeParallelCompilation = providers.environmentVariable("WASMTIME_FEATURE_PARALLEL_COMPILATION").orElse("ON")
 val wasmtimeUnwindTables = providers.environmentVariable("WASMTIME_UNWIND_TABLES").orElse("0")
 val usePrebuiltLinuxArm64 = providers.gradleProperty("wasmtimeLinuxArm64Prebuilt")
@@ -108,6 +109,20 @@ val buildSlimWasmtimeIosArm64 = tasks.register<Exec>("buildSlimWasmtimeIosArm64"
     outputs.files(slimWasmtimeIosArm64, slimWasmtimeIosArm64.resolveSibling("build.stamp"))
 }
 
+val buildSlimWasmtimeIosSimulatorArm64 = tasks.register<Exec>("buildSlimWasmtimeIosSimulatorArm64") {
+    description = "Build the compact Wasmtime static archive for iOS Simulator ARM64."
+    workingDir(rootProject.projectDir)
+    commandLine(wasmtimeBash.get(), project.file("src/native/build-slim-wasmtime.sh"), "ios-simulator-arm64")
+    inputs.file(project.file("src/native/build-slim-wasmtime.sh"))
+    inputs.property("wasmtimeVersion", wasmtimeVersion)
+    inputs.property("rustVersion", wasmtimeRustVersion)
+    inputs.property("optLevel", wasmtimeOptLevel)
+    inputs.property("compilerOptLevel", wasmtimeCompilerOptLevel)
+    inputs.property("parallelCompilation", wasmtimeParallelCompilation)
+    inputs.property("unwindTables", wasmtimeUnwindTables)
+    outputs.files(slimWasmtimeIosSimulatorArm64, slimWasmtimeIosSimulatorArm64.resolveSibling("build.stamp"))
+}
+
 val buildSlimWasmtimeAndroidArm64 = tasks.register<Exec>("buildSlimWasmtimeAndroidArm64") {
     description = "Build the compact Wasmtime static archive for Android ARM64."
     workingDir(rootProject.projectDir)
@@ -147,7 +162,7 @@ tasks.register("buildSlimWasmtime") {
     description = "Build compact Wasmtime archives for all native targets."
     dependsOn(buildSlimWasmtimeLinux, buildSlimWasmtimeLinuxArm64, buildSlimWasmtimeWindows, buildSlimWasmtimeAndroid)
     if (System.getProperty("os.name").lowercase().contains("mac")) {
-        dependsOn(buildSlimWasmtimeMacosArm64, buildSlimWasmtimeIosArm64)
+        dependsOn(buildSlimWasmtimeMacosArm64, buildSlimWasmtimeIosArm64, buildSlimWasmtimeIosSimulatorArm64)
     }
 }
 
@@ -225,7 +240,7 @@ val buildWindowsNativeBridge = tasks.register<Exec>("buildWindowsNativeBridge") 
 fun registerAppleNativeBridge(name: String, command: String, archive: File, outputTarget: String, slimTask: TaskProvider<Exec>) =
     tasks.register<Exec>(name) {
         description = "Build the native Wasmtime C bridge archive for $command."
-        if (useFullWasmtime.get() != "1" || command == "ios-arm64") dependsOn(slimTask)
+        if (useFullWasmtime.get() != "1" || command.startsWith("ios-")) dependsOn(slimTask)
         workingDir(rootProject.projectDir)
         commandLine(wasmtimeBash.get(), project.file("src/native/build.sh"), command)
         inputs.files(
@@ -247,6 +262,13 @@ val buildMacosArm64NativeBridge = registerAppleNativeBridge(
 )
 val buildIosArm64NativeBridge = registerAppleNativeBridge(
     "buildIosArm64NativeBridge", "ios-arm64", slimWasmtimeIosArm64, "iosArm64", buildSlimWasmtimeIosArm64,
+)
+val buildIosSimulatorArm64NativeBridge = registerAppleNativeBridge(
+    "buildIosSimulatorArm64NativeBridge",
+    "ios-simulator-arm64",
+    slimWasmtimeIosSimulatorArm64,
+    "iosSimulatorArm64",
+    buildSlimWasmtimeIosSimulatorArm64,
 )
 
 val testLinuxArm64UnderQemu = tasks.register<Exec>("testLinuxArm64UnderQemu") {
@@ -569,6 +591,22 @@ kotlin {
         }
     }
 
+    iosSimulatorArm64 {
+        compilations.getByName("main") {
+            cinterops.create("wasmtimeKmp") {
+                header(project.file("src/native/wasmtime_kmp.h"))
+                defFile(project.file("src/native/wasmtimeKmpApple.def"))
+                packageName("dev.brahmkshatriya.wasmtime.cinterop")
+                val nativeDir = layout.buildDirectory.dir("native/iosSimulatorArm64").get().asFile
+                extraOpts(
+                    "-libraryPath", nativeDir.absolutePath,
+                    "-staticLibrary", "libwasmtime_kmp_bridge.a",
+                    "-staticLibrary", "libwasmtime.a",
+                )
+            }
+        }
+    }
+
 
     sourceSets.commonMain.dependencies {
         implementation(libs.kotlin.coroutines.core)
@@ -582,6 +620,7 @@ kotlin {
             "mingwX64Main",
             "macosArm64Main",
             "iosArm64Main",
+            "iosSimulatorArm64Main",
         ).forEach { sourceSetName ->
             getByName(sourceSetName) {
                 dependsOn(commonMain)
@@ -603,6 +642,7 @@ kotlin {
             "mingwX64Test",
             "macosArm64Test",
             "iosArm64Test",
+            "iosSimulatorArm64Test",
         ).forEach { getByName(it).dependsOn(nativeHostTest) }
         nativeHostTest.dependencies {
             implementation(kotlin("test"))
@@ -650,14 +690,17 @@ if (System.getProperty("os.name").lowercase().contains("mac")) {
     tasks.matching { it.name == "cinteropWasmtimeKmpIosArm64" }.configureEach {
         useEmbeddedNativeArchives(buildIosArm64NativeBridge, "iosArm64")
     }
+    tasks.matching { it.name == "cinteropWasmtimeKmpIosSimulatorArm64" }.configureEach {
+        useEmbeddedNativeArchives(buildIosSimulatorArm64NativeBridge, "iosSimulatorArm64")
+    }
 }
 
 val verifyAppleNativeLink = tasks.register("verifyAppleNativeLink") {
     group = "verification"
-    description = "Link macOS ARM64 and iOS ARM64 native smoke tests on a macOS/Xcode host."
+    description = "Link macOS ARM64, iOS ARM64, and iOS Simulator ARM64 native smoke tests on a macOS/Xcode host."
     onlyIf { System.getProperty("os.name").lowercase().contains("mac") }
     if (System.getProperty("os.name").lowercase().contains("mac")) {
-        dependsOn("linkDebugTestMacosArm64", "linkDebugTestIosArm64")
+        dependsOn("linkDebugTestMacosArm64", "linkDebugTestIosArm64", "linkDebugTestIosSimulatorArm64")
     }
 }
 

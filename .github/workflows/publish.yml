@@ -515,6 +515,47 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  ios_simulator_arm64:
+    name: Build iOS Simulator ARM64 repository
+    needs: prepare
+    runs-on: macos-15
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-java@v6.0.1
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@v6
+      - uses: actions/cache@v4
+        with:
+          path: |
+            lib/src/native/.deps/cargo
+            lib/src/native/.deps/rustup
+            lib/src/native/.deps/slim/aarch64-ios-sim
+            lib/src/native/.deps/slim-target/aarch64-ios-sim
+          key: wasmtime-ios-simulator-arm64-${{ env.WASMTIME_VERSION }}-rust-${{ env.WASMTIME_RUST_VERSION }}-${{ hashFiles('lib/src/native/build-slim-wasmtime.sh') }}
+      - name: Publish iOS Simulator ARM64 artifact
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "arm64"
+          repository="$GITHUB_WORKSPACE/release/ios-simulator-arm64-repository"
+          rm -rf "$repository"
+          export WASMTIME_MAVEN_REPOSITORY="$repository"
+          ./gradlew --no-daemon --stacktrace --no-configuration-cache \
+            "-PVERSION=$RELEASE_VERSION" \
+            publishWasmtimeIosSimulatorArm64ToMavenRepository
+          test -s "$repository/dev/brahmkshatriya/wasmtime/lib-iossimulatorarm64/$RELEASE_VERSION/lib-iossimulatorarm64-$RELEASE_VERSION.klib"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wasmtime-kmp-repo-ios-simulator-arm64-${{ needs.prepare.outputs.version }}
+          path: release/ios-simulator-arm64-repository
+          if-no-files-found: error
+          retention-days: 7
+
   merge:
     name: Merge and verify complete Maven repository
     needs:
@@ -526,6 +567,7 @@ jobs:
       - windows_x64
       - macos_arm64
       - ios_arm64
+      - ios_simulator_arm64
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -545,7 +587,7 @@ jobs:
         run: |
           set -euo pipefail
           mapfile -t shards < <(find release/shards -mindepth 1 -maxdepth 1 -type d -print | sort)
-          test "${#shards[@]}" -eq 7
+          test "${#shards[@]}" -eq 8
           python3 scripts/merge-wasmtime-repositories.py \
             release/maven-repository "${shards[@]}"
           python3 scripts/verify-wasmtime-repository.py \

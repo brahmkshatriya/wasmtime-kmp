@@ -208,11 +208,11 @@ build_apple() {
     local force_pulley="${5:-0}"
     [[ "$(uname -s)" == "Darwin" ]] || { echo "$konan_dir native bridge requires macOS/Xcode" >&2; exit 1; }
     local headers_triplet="$archive_triplet"
-    [[ "$archive_triplet" == "aarch64-ios" ]] && headers_triplet="aarch64-macos"
+    [[ "$archive_triplet" == aarch64-ios* ]] && headers_triplet="aarch64-macos"
     local dep
     dep="$(download_wasmtime "$headers_triplet")"
     local archive
-    if [[ "${WASMTIME_USE_FULL:-0}" == "1" && "$archive_triplet" != "aarch64-ios" ]]; then
+    if [[ "${WASMTIME_USE_FULL:-0}" == "1" && "$archive_triplet" != aarch64-ios* ]]; then
         archive="$dep/lib/libwasmtime.a"
     else
         archive="$(current_slim_archive "$archive_triplet")" || {
@@ -226,6 +226,11 @@ build_apple() {
     local cc="$(xcrun --sdk "$sdk" -f clang)"
     local ar="$(xcrun -f ar)"
     local flags=(-std=c11 -O2 -fPIC -D_DARWIN_C_SOURCE -arch "$arch" -isysroot "$sdk_path" -I"$dep/include" -I"$NATIVE_DIR")
+    if [[ "$sdk" == "iphonesimulator" ]]; then
+        flags+=(-mios-simulator-version-min="${IPHONEOS_DEPLOYMENT_TARGET:-15.0}")
+    elif [[ "$sdk" == "iphoneos" ]]; then
+        flags+=(-mios-version-min="${IPHONEOS_DEPLOYMENT_TARGET:-15.0}")
+    fi
     [[ "$force_pulley" == "1" ]] && flags+=(-DWASMTIME_KMP_FORCE_PULLEY)
     "$cc" "${flags[@]}" -c "$NATIVE_DIR/wasmtime_kmp.c" -o "$out/wasmtime_kmp.o"
     "$cc" "${flags[@]}" -c "$NATIVE_DIR/wasi_lite.c" -o "$out/wasi_lite.o"
@@ -236,6 +241,7 @@ build_apple() {
 build_macos_x64() { build_apple x86_64-macos macosX64 macosx x86_64 0; }
 build_macos_arm64() { build_apple aarch64-macos macosArm64 macosx arm64 0; }
 build_ios_arm64() { build_apple aarch64-ios iosArm64 iphoneos arm64 1; }
+build_ios_simulator_arm64() { build_apple aarch64-ios-sim iosSimulatorArm64 iphonesimulator arm64 1; }
 
 build_android_abi() {
     local triplet="$1"
@@ -344,6 +350,9 @@ case "${1:-}" in
     ios-arm64)
         build_ios_arm64
         ;;
+    ios-simulator-arm64)
+        build_ios_simulator_arm64
+        ;;
     android-arm64)
         build_android_abi aarch64-android arm64-v8a aarch64-linux-android24-clang
         ;;
@@ -365,7 +374,7 @@ case "${1:-}" in
         build_jvm_linux_arm64
         ;;
     *)
-        echo "usage: $0 {linux-x64|linux-arm64|windows-x64|macos-x64|macos-arm64|ios-arm64|android-arm64|android-x86_64|android-all|jvm-linux-x64|jvm-linux-arm64|jvm-linux-all}" >&2
+        echo "usage: $0 {linux-x64|linux-arm64|windows-x64|macos-x64|macos-arm64|ios-arm64|ios-simulator-arm64|android-arm64|android-x86_64|android-all|jvm-linux-x64|jvm-linux-arm64|jvm-linux-all}" >&2
         exit 2
         ;;
 esac

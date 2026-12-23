@@ -8,7 +8,9 @@ internal actual object PlatformNativeLoader {
     }
 
     actual fun cacheDirectory(): String? =
-        System.getProperty("java.io.tmpdir")
+        System.getProperty("wasmtime.kmp.cacheDir")
             ?.takeIf(String::isNotBlank)
-            ?.let { File(it, "wasmtime-kmp").absolutePath }
+            ?: System.getProperty("java.io.tmpdir")
+                ?.takeIf(String::isNotBlank)
+                ?.let { File(it, "wasmtime-kmp").absolutePath }
 }
