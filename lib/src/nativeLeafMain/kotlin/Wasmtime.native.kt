@@ -759,12 +759,12 @@ private class NativeHttpBridge(
 
     fun cancelCurrent() {
         val operation = currentOperation.load() ?: return
-        val _ = currentOperation.compareAndSet(operation, null)
+        currentOperation.compareAndSet(operation, null).let {}
         operation.job.cancel()
     }
 
     fun release(operation: NativeHttpOperation) {
-        val _ = currentOperation.compareAndSet(operation, null)
+        currentOperation.compareAndSet(operation, null).let {}
     }
 
     fun close() {
@@ -787,13 +787,13 @@ private class NativeHttpOperation(
             response.store(encodeBoundedHttpResponse(handler.execute(request), maxHttpResponseBytes))
             state.store(1)
         } catch (_: CancellationException) {
-            val _ = state.compareAndSet(0, -1)
+            state.compareAndSet(0, -1).let {}
         } catch (_: Throwable) {
-            val _ = state.compareAndSet(0, -1)
+            state.compareAndSet(0, -1).let {}
         }
     }.apply {
         invokeOnCompletion {
-            val _ = state.compareAndSet(0, -1)
+            state.compareAndSet(0, -1).let {}
             completion.complete(Unit)
         }
     }

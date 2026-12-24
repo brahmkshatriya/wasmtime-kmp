@@ -10,6 +10,22 @@ ROOT="$(cd "$NATIVE_DIR/../../.." && pwd)"
 VERSION="${WASMTIME_VERSION:-51.0.0}"
 DEPS="$NATIVE_DIR/.deps"
 
+CORE_BRIDGE_SOURCES=(
+    wasmtime_kmp_sha256.c
+    wasmtime_kmp_cache.c
+    wasmtime_kmp_epoch.c
+    wasmtime_kmp_http.c
+    wasmtime_kmp_host_imports.c
+    wasmtime_kmp_runtime.c
+    wasmtime_kmp_calls.c
+    wasi_lite.c
+)
+
+JNI_BRIDGE_SOURCES=(
+    wasmtime_kmp_jni_support.c
+    wasmtime_kmp_jni.c
+)
+
 download_wasmtime() (
     set -e
     local triplet="$1"
@@ -143,15 +159,18 @@ build_linux() {
     local out="$ROOT/lib/build/native/$konan_dir"
     mkdir -p "$out"
 
-    "$cc" -std=c11 -O2 -fPIC \
-        -I"$dep/include" -I"$NATIVE_DIR" \
-        -c "$NATIVE_DIR/wasmtime_kmp.c" \
-        -o "$out/wasmtime_kmp.o"
-    "$cc" -std=c11 -O2 -fPIC \
-        -I"$dep/include" -I"$NATIVE_DIR" \
-        -c "$NATIVE_DIR/wasi_lite.c" \
-        -o "$out/wasi_lite.o"
-    "$ar" rcs "$out/libwasmtime_kmp_bridge.a" "$out/wasmtime_kmp.o" "$out/wasi_lite.o"
+    local objects=()
+    local src obj
+    for src in "${CORE_BRIDGE_SOURCES[@]}"; do
+        obj="$out/${src%.c}.o"
+        "$cc" -std=c11 -O2 -fPIC \
+            -I"$dep/include" -I"$NATIVE_DIR" \
+            -c "$NATIVE_DIR/$src" \
+            -o "$obj"
+        objects+=("$obj")
+    done
+    rm -f "$out/libwasmtime_kmp_bridge.a"
+    "$ar" rcs "$out/libwasmtime_kmp_bridge.a" "${objects[@]}"
     cp "$archive" "$out/libwasmtime.a"
 }
 
@@ -192,11 +211,15 @@ build_windows_x64() {
         )
     fi
 
-    "$cc" "${flags[@]}" -c "$NATIVE_DIR/wasmtime_kmp.c" -o "$out/wasmtime_kmp.o"
-    "$cc" "${flags[@]}" -c "$NATIVE_DIR/wasi_lite.c" -o "$out/wasi_lite.o"
-    "$cc" "${flags[@]}" -c "$NATIVE_DIR/windows_compat.c" -o "$out/windows_compat.o"
-    "$ar" rcs "$out/libwasmtime_kmp_bridge.a" \
-        "$out/wasmtime_kmp.o" "$out/wasi_lite.o" "$out/windows_compat.o"
+    local objects=()
+    local src obj
+    for src in "${CORE_BRIDGE_SOURCES[@]}" windows_compat.c; do
+        obj="$out/${src%.c}.o"
+        "$cc" "${flags[@]}" -c "$NATIVE_DIR/$src" -o "$obj"
+        objects+=("$obj")
+    done
+    rm -f "$out/libwasmtime_kmp_bridge.a"
+    "$ar" rcs "$out/libwasmtime_kmp_bridge.a" "${objects[@]}"
     cp "$archive" "$out/libwasmtime.a"
 }
 
@@ -232,9 +255,15 @@ build_apple() {
         flags+=(-mios-version-min="${IPHONEOS_DEPLOYMENT_TARGET:-15.0}")
     fi
     [[ "$force_pulley" == "1" ]] && flags+=(-DWASMTIME_KMP_FORCE_PULLEY)
-    "$cc" "${flags[@]}" -c "$NATIVE_DIR/wasmtime_kmp.c" -o "$out/wasmtime_kmp.o"
-    "$cc" "${flags[@]}" -c "$NATIVE_DIR/wasi_lite.c" -o "$out/wasi_lite.o"
-    "$ar" rcs "$out/libwasmtime_kmp_bridge.a" "$out/wasmtime_kmp.o" "$out/wasi_lite.o"
+    local objects=()
+    local src obj
+    for src in "${CORE_BRIDGE_SOURCES[@]}"; do
+        obj="$out/${src%.c}.o"
+        "$cc" "${flags[@]}" -c "$NATIVE_DIR/$src" -o "$obj"
+        objects+=("$obj")
+    done
+    rm -f "$out/libwasmtime_kmp_bridge.a"
+    "$ar" rcs "$out/libwasmtime_kmp_bridge.a" "${objects[@]}"
     cp "$archive" "$out/libwasmtime.a"
 }
 
@@ -262,11 +291,16 @@ build_android_abi() {
     fi
 
     mkdir -p "$out"
+    local jni_sources=()
+    local src
+    for src in "${CORE_BRIDGE_SOURCES[@]}" "${JNI_BRIDGE_SOURCES[@]}"; do
+        jni_sources+=("$NATIVE_DIR/$src")
+    done
     "$cc" -std=c11 -Os -fPIC -shared -fvisibility=hidden \
         -ffunction-sections -fdata-sections \
         -fno-unwind-tables -fno-asynchronous-unwind-tables \
         -I"$dep/include" -I"$NATIVE_DIR" \
-        "$NATIVE_DIR/wasmtime_kmp.c" "$NATIVE_DIR/wasi_lite.c" "$archive" \
+        "${jni_sources[@]}" "$archive" \
         -Wl,--exclude-libs,ALL -Wl,--version-script="$NATIVE_DIR/wasmtime_kmp_jni.map" \
         -Wl,-T,"$NATIVE_DIR/wasmtime_kmp_no_eh.lds" -Wl,--no-eh-frame-hdr \
         -Wl,--gc-sections -Wl,--icf=all -Wl,-z,max-page-size=16384 \
@@ -297,12 +331,17 @@ build_jvm_linux() {
     fi
 
     mkdir -p "$out"
+    local jni_sources=()
+    local src
+    for src in "${CORE_BRIDGE_SOURCES[@]}" "${JNI_BRIDGE_SOURCES[@]}"; do
+        jni_sources+=("$NATIVE_DIR/$src")
+    done
     "$cc" -std=c11 -Os -fPIC -shared -fvisibility=hidden \
         -ffunction-sections -fdata-sections \
         -fno-unwind-tables -fno-asynchronous-unwind-tables -DWASMTIME_KMP_JNI \
         -I"$dep/include" -I"$NATIVE_DIR" \
         -I"$java_home/include" -I"$java_home/include/linux" \
-        "$NATIVE_DIR/wasmtime_kmp.c" "$NATIVE_DIR/wasi_lite.c" "$archive" \
+        "${jni_sources[@]}" "$archive" \
         -Wl,--exclude-libs,ALL -Wl,--version-script="$NATIVE_DIR/wasmtime_kmp_jni.map" \
         -Wl,-T,"$NATIVE_DIR/wasmtime_kmp_no_eh.lds" -Wl,--no-eh-frame-hdr \
         "${linker_flags[@]}" \

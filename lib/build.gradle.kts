@@ -172,6 +172,68 @@ fun org.gradle.api.Task.trackOptionalSlimArchive(file: File) {
     inputs.property("wasmtimeVersion", wasmtimeVersion)
 }
 
+val nativeBridgeCoreFiles = listOf(
+    "src/native/wasmtime_kmp.h",
+    "src/native/wasmtime_kmp_internal.h",
+    "src/native/wasmtime_kmp_sha256.c",
+    "src/native/wasmtime_kmp_cache.c",
+    "src/native/wasmtime_kmp_epoch.c",
+    "src/native/wasmtime_kmp_http.c",
+    "src/native/wasmtime_kmp_host_imports.c",
+    "src/native/wasmtime_kmp_runtime.c",
+    "src/native/wasmtime_kmp_calls.c",
+    "src/native/wasi_lite.h",
+    "src/native/wasi_lite.c",
+).map(project::file)
+
+val nativeBridgeJniFiles = nativeBridgeCoreFiles + listOf(
+    "src/native/wasmtime_kmp_jni.map",
+    "src/native/wasmtime_kmp_no_eh.lds",
+    "src/native/wasmtime_kmp_jni_internal.h",
+    "src/native/wasmtime_kmp_jni_support.c",
+    "src/native/wasmtime_kmp_jni.c",
+).map(project::file)
+
+val generatedWasmJsDir = layout.buildDirectory.dir("generated/wasmJsSources/kotlin")
+val generateWasmJsScripts = tasks.register("generateWasmJsScripts") {
+    description = "Embed standalone wasmJs host runtime and extension worker JS files as Kotlin constants."
+    val hostScript = project.file("src/wasmJsMain/js/wasmtime_host_runtime.js")
+    val workerScript = project.file("src/wasmJsMain/js/wasmtime_extension_worker.js")
+    inputs.files(hostScript, workerScript)
+    outputs.dir(generatedWasmJsDir)
+    doLast {
+        fun kotlinStringLiteral(text: String): String = buildString(text.length + 32) {
+            append('"')
+            for (ch in text) {
+                when (ch) {
+                    '\\' -> append("\\\\")
+                    '"' -> append("\\\"")
+                    '$' -> append("\\$")
+                    '\n' -> append("\\n")
+                    '\r' -> append("\\r")
+                    '\t' -> append("\\t")
+                    else -> append(ch)
+                }
+            }
+            append('"')
+        }
+        val outFile = generatedWasmJsDir.get().asFile
+            .resolve("dev/brahmkshatriya/wasmtime/WasmJsScripts.kt")
+        outFile.parentFile.mkdirs()
+        outFile.writeText(
+            buildString {
+                appendLine("package dev.brahmkshatriya.wasmtime")
+                appendLine()
+                append("internal const val WASM_JS_HOST_SOURCE: String = ")
+                appendLine(kotlinStringLiteral(hostScript.readText().trim()))
+                appendLine()
+                append("internal const val WASM_JS_EXTENSION_WORKER_SOURCE: String = ")
+                appendLine(kotlinStringLiteral(workerScript.readText().trim()))
+            },
+        )
+    }
+}
+
 tasks.register<Exec>("buildLinuxNativeBridge") {
     description = "Build the native Wasmtime C bridge archive for Linux x64."
     if (useFullWasmtime.get() != "1") {
@@ -179,13 +241,7 @@ tasks.register<Exec>("buildLinuxNativeBridge") {
     }
     workingDir(rootProject.projectDir)
     commandLine(wasmtimeBash.get(), project.file("src/native/build.sh"), "linux-x64")
-    inputs.files(
-        project.file("src/native/build.sh"),
-        project.file("src/native/wasmtime_kmp.h"),
-        project.file("src/native/wasmtime_kmp.c"),
-        project.file("src/native/wasi_lite.h"),
-        project.file("src/native/wasi_lite.c"),
-    )
+    inputs.files(project.file("src/native/build.sh"), nativeBridgeCoreFiles)
     trackOptionalSlimArchive(slimWasmtimeLinux)
     outputs.files(layout.buildDirectory.file("native/linuxX64/libwasmtime_kmp_bridge.a"), layout.buildDirectory.file("native/linuxX64/libwasmtime.a"))
 }
@@ -200,13 +256,7 @@ tasks.register<Exec>("buildLinuxArm64NativeBridge") {
     }
     workingDir(rootProject.projectDir)
     commandLine(wasmtimeBash.get(), project.file("src/native/build.sh"), "linux-arm64")
-    inputs.files(
-        project.file("src/native/build.sh"),
-        project.file("src/native/wasmtime_kmp.h"),
-        project.file("src/native/wasmtime_kmp.c"),
-        project.file("src/native/wasi_lite.h"),
-        project.file("src/native/wasi_lite.c"),
-    )
+    inputs.files(project.file("src/native/build.sh"), nativeBridgeCoreFiles)
     trackOptionalSlimArchive(slimWasmtimeLinuxArm64)
     outputs.files(
         layout.buildDirectory.file("native/linuxArm64/libwasmtime_kmp_bridge.a"),
@@ -223,10 +273,7 @@ val buildWindowsNativeBridge = tasks.register<Exec>("buildWindowsNativeBridge") 
     commandLine(wasmtimeBash.get(), project.file("src/native/build.sh"), "windows-x64")
     inputs.files(
         project.file("src/native/build.sh"),
-        project.file("src/native/wasmtime_kmp.h"),
-        project.file("src/native/wasmtime_kmp.c"),
-        project.file("src/native/wasi_lite.h"),
-        project.file("src/native/wasi_lite.c"),
+        nativeBridgeCoreFiles,
         project.file("src/native/windows_compat.h"),
         project.file("src/native/windows_compat.c"),
     )
@@ -243,13 +290,7 @@ fun registerAppleNativeBridge(name: String, command: String, archive: File, outp
         if (useFullWasmtime.get() != "1" || command.startsWith("ios-")) dependsOn(slimTask)
         workingDir(rootProject.projectDir)
         commandLine(wasmtimeBash.get(), project.file("src/native/build.sh"), command)
-        inputs.files(
-            project.file("src/native/build.sh"),
-            project.file("src/native/wasmtime_kmp.h"),
-            project.file("src/native/wasmtime_kmp.c"),
-            project.file("src/native/wasi_lite.h"),
-            project.file("src/native/wasi_lite.c"),
-        )
+        inputs.files(project.file("src/native/build.sh"), nativeBridgeCoreFiles)
         trackOptionalSlimArchive(archive)
         outputs.files(
             layout.buildDirectory.file("native/$outputTarget/libwasmtime_kmp_bridge.a"),
@@ -296,12 +337,7 @@ val testNativeSecurity = tasks.register<Exec>("testNativeSecurity") {
         layout.buildDirectory.dir("native/linuxX64").get().asFile.absolutePath,
     )
     inputs.files(fileTree("src/native/security"))
-    inputs.files(
-        project.file("src/native/wasmtime_kmp.h"),
-        project.file("src/native/wasmtime_kmp.c"),
-        project.file("src/native/wasi_lite.h"),
-        project.file("src/native/wasi_lite.c"),
-    )
+    inputs.files(nativeBridgeCoreFiles)
 }
 
 val buildAndroidArm64NativeBridge = tasks.register<Exec>("buildAndroidArm64NativeBridge") {
@@ -309,15 +345,7 @@ val buildAndroidArm64NativeBridge = tasks.register<Exec>("buildAndroidArm64Nativ
     if (useFullWasmtime.get() != "1") dependsOn(buildSlimWasmtimeAndroidArm64)
     workingDir(rootProject.projectDir)
     commandLine(wasmtimeBash.get(), project.file("src/native/build.sh"), "android-arm64")
-    inputs.files(
-        project.file("src/native/build.sh"),
-        project.file("src/native/wasmtime_kmp_jni.map"),
-        project.file("src/native/wasmtime_kmp_no_eh.lds"),
-        project.file("src/native/wasmtime_kmp.h"),
-        project.file("src/native/wasmtime_kmp.c"),
-        project.file("src/native/wasi_lite.h"),
-        project.file("src/native/wasi_lite.c"),
-    )
+    inputs.files(project.file("src/native/build.sh"), nativeBridgeJniFiles)
     trackOptionalSlimArchive(slimWasmtimeAndroidArm64)
     outputs.file(layout.buildDirectory.file("generated/jniLibs/arm64-v8a/libwasmtime_kmp.so"))
 }
@@ -327,15 +355,7 @@ val buildAndroidX64NativeBridge = tasks.register<Exec>("buildAndroidX64NativeBri
     if (useFullWasmtime.get() != "1") dependsOn(buildSlimWasmtimeAndroidX64)
     workingDir(rootProject.projectDir)
     commandLine(wasmtimeBash.get(), project.file("src/native/build.sh"), "android-x86_64")
-    inputs.files(
-        project.file("src/native/build.sh"),
-        project.file("src/native/wasmtime_kmp_jni.map"),
-        project.file("src/native/wasmtime_kmp_no_eh.lds"),
-        project.file("src/native/wasmtime_kmp.h"),
-        project.file("src/native/wasmtime_kmp.c"),
-        project.file("src/native/wasi_lite.h"),
-        project.file("src/native/wasi_lite.c"),
-    )
+    inputs.files(project.file("src/native/build.sh"), nativeBridgeJniFiles)
     trackOptionalSlimArchive(slimWasmtimeAndroidX64)
     outputs.file(layout.buildDirectory.file("generated/jniLibs/x86_64/libwasmtime_kmp.so"))
 }
@@ -379,15 +399,7 @@ val buildJvmLinuxX64NativeBridge = tasks.register<Exec>("buildJvmLinuxX64NativeB
     if (useFullWasmtime.get() != "1") dependsOn(buildSlimWasmtimeLinux)
     workingDir(rootProject.projectDir)
     commandLine(wasmtimeBash.get(), project.file("src/native/build.sh"), "jvm-linux-x64")
-    inputs.files(
-        project.file("src/native/build.sh"),
-        project.file("src/native/wasmtime_kmp_jni.map"),
-        project.file("src/native/wasmtime_kmp_no_eh.lds"),
-        project.file("src/native/wasmtime_kmp.h"),
-        project.file("src/native/wasmtime_kmp.c"),
-        project.file("src/native/wasi_lite.h"),
-        project.file("src/native/wasi_lite.c"),
-    )
+    inputs.files(project.file("src/native/build.sh"), nativeBridgeJniFiles)
     trackOptionalSlimArchive(slimWasmtimeLinux)
     outputs.file(layout.buildDirectory.file("native/jvmLinuxX64/libwasmtime_kmp.so"))
 }
@@ -400,15 +412,7 @@ val buildJvmLinuxArm64NativeBridge = tasks.register<Exec>("buildJvmLinuxArm64Nat
     }
     workingDir(rootProject.projectDir)
     commandLine(wasmtimeBash.get(), project.file("src/native/build.sh"), "jvm-linux-arm64")
-    inputs.files(
-        project.file("src/native/build.sh"),
-        project.file("src/native/wasmtime_kmp_jni.map"),
-        project.file("src/native/wasmtime_kmp_no_eh.lds"),
-        project.file("src/native/wasmtime_kmp.h"),
-        project.file("src/native/wasmtime_kmp.c"),
-        project.file("src/native/wasi_lite.h"),
-        project.file("src/native/wasi_lite.c"),
-    )
+    inputs.files(project.file("src/native/build.sh"), nativeBridgeJniFiles)
     trackOptionalSlimArchive(slimWasmtimeLinuxArm64)
     outputs.file(layout.buildDirectory.file("native/jvmLinuxArm64/libwasmtime_kmp.so"))
 }
@@ -655,6 +659,9 @@ kotlin {
         }
         getByName("jvmMain") {
             dependsOn(jniMain)
+        }
+        getByName("wasmJsMain") {
+            kotlin.srcDir(generateWasmJsScripts)
         }
     }
 }
