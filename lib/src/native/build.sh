@@ -107,11 +107,15 @@ find_linux_arm64_tool() {
 
 find_konan_dependency() {
     local pattern="$1"
+    local konan_dir="${KONAN_DATA_DIR:-$HOME/.konan}"
+    if is_windows_host && command -v cygpath >/dev/null 2>&1; then
+        konan_dir="$(cygpath -u "$konan_dir")"
+    fi
     local candidate
-    for candidate in "$HOME"/.konan/dependencies/$pattern; do
+    for candidate in "$konan_dir"/dependencies/$pattern; do
         if [[ -d "$candidate" ]]; then printf '%s\n' "$candidate"; return; fi
     done
-    echo "Kotlin/Native dependency not found: $pattern" >&2
+    echo "Kotlin/Native dependency not found: $pattern (under $konan_dir/dependencies)" >&2
     exit 1
 }
 
@@ -196,11 +200,17 @@ build_windows_x64() {
 
     local cc ar
     local flags=(-std=c11 -O2 -D_WIN32_WINNT=0x0601 -I"$headers/include" -I"$NATIVE_DIR")
+    local mingw="$(find_konan_dependency 'msys2-mingw-w64-x86_64-*')"
     if is_windows_host; then
-        cc="$(find_windows_native_tool gcc)"
-        ar="$(find_windows_native_tool ar)"
+        # Always compile against Kotlin/Native's bundled MinGW sysroot so the C bridge
+        # matches the exact CRT/winpthreads ABI Kotlin/Native links against (avoiding
+        # newer MSYS2 time64 symbols such as clock_gettime64, nanosleep64, stat64i32).
+        export PATH="$mingw/bin:$PATH"
+        cc="${WASMTIME_WINDOWS_GCC:-$mingw/bin/gcc.exe}"
+        ar="${WASMTIME_WINDOWS_AR:-$mingw/bin/ar.exe}"
+        [[ -x "$cc" ]] || { echo "Kotlin/Native MinGW gcc not found: $cc" >&2; exit 1; }
+        [[ -x "$ar" ]] || { echo "Kotlin/Native MinGW ar not found: $ar" >&2; exit 1; }
     else
-        local mingw="$(find_konan_dependency 'msys2-mingw-w64-x86_64-*')"
         local llvm="$(find_konan_dependency 'llvm-*-x86_64-linux-essentials-*')"
         cc="$llvm/bin/clang"
         ar="$llvm/bin/llvm-ar"

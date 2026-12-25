@@ -418,12 +418,21 @@ jobs:
         run: |
           set -euo pipefail
           case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) ;; *) echo "not running on Windows" >&2; exit 1;; esac
+          ./gradlew --no-daemon --stacktrace --no-configuration-cache :lib:downloadKotlinNativeDistribution
+          konan_dir="${KONAN_DATA_DIR:-$HOME/.konan}"
+          if command -v cygpath >/dev/null 2>&1; then
+            konan_dir="$(cygpath -u "$konan_dir")"
+          fi
+          konanc="$(find "$konan_dir" -maxdepth 3 -path '*/kotlin-native-prebuilt-windows-*/bin/konanc.bat' -print -quit)"
+          test -n "$konanc"
+          MSYS_NO_PATHCONV=1 cmd.exe /c "$(cygpath -w "$konanc")" -target mingw_x64 -Xcheck-dependencies
           repository_posix="$PWD/release/windows-x64-repository"
           repository_windows="$(cygpath -w "$repository_posix")"
           rm -rf "$repository_posix"
           export WASMTIME_MAVEN_REPOSITORY="$repository_windows"
           ./gradlew --no-daemon --stacktrace --no-configuration-cache \
             "-PVERSION=$RELEASE_VERSION" \
+            :lib:mingwX64Test \
             publishWasmtimeWindowsX64ToMavenRepository
           test -s "$repository_posix/dev/brahmkshatriya/wasmtime/lib-mingwx64/$RELEASE_VERSION/lib-mingwx64-$RELEASE_VERSION.klib"
       - uses: actions/upload-artifact@v4
