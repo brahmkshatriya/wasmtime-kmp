@@ -27,8 +27,8 @@ data class WasmtimeWorkerConfig(
     /** Process name used for the optional shared POSIX zygote process. */
     val zygoteProcessName: String = "${processNamePrefix}zygote",
     /**
-     * Enables POSIX `fork()` zygote Copy-on-Write sharing of compiled open-world runtime modules on
-     * Linux and macOS. Ignored on Windows, where workers always spawn directly.
+     * Enables Linux `fork()` zygote Copy-on-Write sharing of compiled open-world runtime modules.
+     * Ignored on macOS and Windows, where workers always spawn directly.
      */
     val useZygote: Boolean = true,
     /**

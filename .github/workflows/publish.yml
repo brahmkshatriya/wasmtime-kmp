@@ -112,6 +112,8 @@ jobs:
           distribution: temurin
           java-version: 21
       - uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-read-only: false
       - uses: actions/cache@v4
         with:
           path: ~/.konan
@@ -157,6 +159,8 @@ jobs:
           distribution: temurin
           java-version: 21
       - uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-read-only: false
       - uses: android-actions/setup-android@v4
       - name: Install Android NDK r29
         shell: bash
@@ -230,6 +234,8 @@ jobs:
           distribution: temurin
           java-version: 21
       - uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-read-only: false
       - uses: actions/cache@v4
         with:
           path: ~/.konan
@@ -326,6 +332,8 @@ jobs:
           distribution: temurin
           java-version: 21
       - uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-read-only: false
       - uses: actions/cache@v4
         with:
           path: ~/.konan
@@ -376,6 +384,8 @@ jobs:
           distribution: temurin
           java-version: 21
       - uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-read-only: false
       - uses: actions/cache@v4
         with:
           path: ~/.konan
@@ -438,6 +448,8 @@ jobs:
           distribution: temurin
           java-version: 21
       - uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-read-only: false
       - uses: actions/cache@v4
         with:
           path: ~/.konan
@@ -508,6 +520,8 @@ jobs:
           distribution: temurin
           java-version: 21
       - uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-read-only: false
       - uses: actions/cache@v4
         with:
           path: ~/.konan

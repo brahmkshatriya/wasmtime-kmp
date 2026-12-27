@@ -228,7 +228,7 @@ static void write_u32_be(uint8_t *p, uint32_t v) {
     p[3] = (uint8_t)v;
 }
 
-#if !defined(_WIN32)
+#if defined(__linux__)
 static void write_i64_be(uint8_t *p, int64_t v) {
     uint64_t u = (uint64_t)v;
     write_u32_be(p, (uint32_t)(u >> 32));
@@ -1300,7 +1300,7 @@ static void set_worker_comm_name(const char *prefix, const char *ext_name, const
 #endif
 }
 
-#if !defined(_WIN32)
+#if defined(__linux__)
 static void overwrite_argv_title(
     char *argv0,
     size_t argv_span,
@@ -1468,7 +1468,7 @@ static int run_worker_session(int port, const char *token, const char *runtime_d
     return 0;
 }
 
-#if !defined(_WIN32)
+#if defined(__linux__)
 static int send_raw_frame(wkw_sock_t fd, uint8_t type, int32_t req_id, const uint8_t *payload, size_t len) {
     uint8_t hdr[FRAME_HEADER_BYTES];
     hdr[0] = type;
@@ -1708,10 +1708,12 @@ int main(int argc, char **argv) {
 #endif
 
     if (is_zygote) {
-#if defined(_WIN32)
+#if !defined(__linux__)
         (void)zygote_name;
         free(owned_token);
+#if defined(_WIN32)
         WSACleanup();
+#endif
         return 3;
 #else
         char *owned_runtime_dir = wkw_strdup(runtime_dir);

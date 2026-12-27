@@ -272,7 +272,7 @@ int wasmtime_kmp_worker_write_file_atomic(
     if (!path || !path[0]) return 0;
     char tmp[4200];
     int64_t pid = wasmtime_kmp_proc_current_pid();
-    snprintf(tmp, sizeof(tmp), "%s.tmp.%lld", path, (long long)pid);
+    snprintf(tmp, sizeof(tmp), "%s.tmp.%lu", path, (unsigned long)pid);
 
     FILE *f = fopen(tmp, "wb");
     if (!f) return 0;
@@ -299,10 +299,10 @@ int wasmtime_kmp_worker_write_file_atomic(
 }
 
 int wasmtime_kmp_worker_supports_zygote(void) {
-#if defined(_WIN32)
-    return 0;
-#else
+#if defined(__linux__)
     return 1;
+#else
+    return 0;
 #endif
 }
 
