@@ -92,6 +92,16 @@ internal fun createWasmJsExtensionWorkerTransport(
             }
         }
 
+        override fun pauseExecutionDeadline(): AutoCloseable {
+            jsPauseExtensionWorkerDeadline(session)
+            var released = false
+            return AutoCloseable {
+                if (released) return@AutoCloseable
+                released = true
+                jsResumeExtensionWorkerDeadline(session)
+            }
+        }
+
         override fun close() {
             scope.cancel()
             jsCloseExtensionWorker(session)
@@ -171,8 +181,10 @@ private suspend fun JsAny.awaitWorkerBytes(
                 if (continuation.isActive) {
                     val message = jsErrorMessage(reason)
                     when (jsErrorName(reason)) {
-                        "WasmtimeExtensionCancelled", "WasmtimeExtensionTimeout" ->
+                        "WasmtimeExtensionCancelled" ->
                             continuation.resumeWithException(CancellationException(message))
+                        "WasmtimeExtensionTimeout" ->
+                            continuation.resumeWithException(WasmtimeTimeoutException(message))
                         "WasmtimeExtensionRemote" ->
                             continuation.resumeWithException(
                                 WasmtimeExtensionException(
@@ -234,6 +246,12 @@ private external fun jsInvokeExtensionWorker(
 
 @JsFun("(session) => session.close()")
 private external fun jsCloseExtensionWorker(session: JsAny)
+
+@JsFun("(session) => session.pauseDeadline()")
+private external fun jsPauseExtensionWorkerDeadline(session: JsAny)
+
+@JsFun("(session) => session.resumeDeadline()")
+private external fun jsResumeExtensionWorkerDeadline(session: JsAny)
 
 @JsFun("(task) => task.promise")
 private external fun jsExtensionWorkerTaskPromise(task: JsAny): Promise<JsAny>

@@ -164,6 +164,16 @@ private class NativeHandle<T : Any>(initial: T) {
         }
     }
 
+    fun withOpenIfAlive(block: (T) -> Unit) {
+        acquire()
+        try {
+            val current = value ?: return
+            block(current)
+        } finally {
+            release()
+        }
+    }
+
     fun close(block: (T) -> Unit) {
         acquire()
         try {
@@ -272,6 +282,12 @@ private class NativeWasmtimeInstance(
         val memory = NativeWasmtimeMemory(handle, exportName)
         memory.size()
         return memory
+    }
+
+    override fun setExecutionDeadlinePaused(paused: Boolean) {
+        handle.withOpenIfAlive { current ->
+            wasmtime_kmp_instance_set_deadline_paused(current, if (paused) 1 else 0)
+        }
     }
 
     override fun close() = handle.close(::wasmtime_kmp_close)

@@ -556,6 +556,15 @@ class WasmtimeInstance internal constructor(
         }
     }
 
+    internal fun setExecutionDeadlinePaused(paused: Boolean) {
+        if (!tryBeginUse()) return
+        try {
+            platform.setExecutionDeadlinePaused(paused)
+        } finally {
+            endUse()
+        }
+    }
+
     /** Releases the instance after in-flight calls finish. Safe to call more than once. */
     fun close() {
         withLifecycleLock {
@@ -567,6 +576,16 @@ class WasmtimeInstance internal constructor(
             memories.clear()
         }
         if (activeUses.load() == 0) closePlatformOnce()
+    }
+
+    private fun tryBeginUse(): Boolean {
+        if (closing.load() != 0) return false
+        check(activeUses.addAndFetch(1) > 0) { "Wasmtime instance lifecycle overflow" }
+        if (closing.load() != 0) {
+            finishUse()
+            return false
+        }
+        return true
     }
 
     private fun beginUse() {
@@ -679,6 +698,7 @@ internal interface PlatformWasmtimeInstance {
     fun resolveI32(exportName: String): PlatformWasmtimeI32Function
     fun resolveFunction(exportName: String, type: WasmtimeFunctionType): PlatformWasmtimeFunction
     fun resolveMemory(exportName: String): PlatformWasmtimeMemory
+    fun setExecutionDeadlinePaused(paused: Boolean) {}
     fun close()
 }
 

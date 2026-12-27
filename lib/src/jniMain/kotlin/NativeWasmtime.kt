@@ -192,6 +192,7 @@ internal object NativeWasmtime {
     external fun nativeCallerMemorySize(callerHandle: Long, exportName: String): Int
     external fun nativeCallerMemoryRead(callerHandle: Long, exportName: String, offset: Int, length: Int): ByteArray
     external fun nativeCallerMemoryWrite(callerHandle: Long, exportName: String, offset: Int, bytes: ByteArray)
+    external fun nativeSetDeadlinePaused(handle: Long, paused: Boolean)
     external fun nativeClose(handle: Long)
 }
 

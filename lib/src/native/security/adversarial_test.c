@@ -180,6 +180,35 @@ int main(int argc, char **argv) {
     wasmtime_kmp_close(instance);
     puts("SECURITY|gc_heap_limit=ok");
 
+    // Multi-memory bombs (32 x 128 MiB) must be rejected before instantiation allocates memory.
+    limits = limits_default();
+    limits.max_memory_bytes = 128LL * 1024 * 1024;
+    instance = load_fixture(fixtures, "multi-memory-bomb.wasm", &limits, NULL, NULL, &error);
+    assert(instance == NULL);
+    assert(error != NULL);
+    wasmtime_kmp_string_free(error); error = NULL;
+    puts("SECURITY|multi_memory_rejected=ok");
+
+    // Multi-table modules exceeding the store table cap must be rejected.
+    limits = limits_default();
+    instance = load_fixture(fixtures, "multi-table-bomb.wasm", &limits, NULL, NULL, &error);
+    assert(instance == NULL);
+    assert(error != NULL);
+    wasmtime_kmp_string_free(error); error = NULL;
+    puts("SECURITY|multi_table_rejected=ok");
+
+    // Single linear memory + Wasm-GC together must work under memories=1 while still enforcing max_memory_bytes.
+    limits = limits_default();
+    limits.max_memory_bytes = 256 * 1024;
+    instance = load_fixture(fixtures, "memory-plus-gc.wasm", &limits, NULL, NULL, &error);
+    assert(instance != NULL);
+    assert(call_run(instance, 16, 0, &error) == 16);
+    assert(call_run(instance, 1024 * 1024, 0, &error) == INT32_MIN);
+    assert(error != NULL);
+    wasmtime_kmp_string_free(error); error = NULL;
+    wasmtime_kmp_close(instance);
+    puts("SECURITY|linear_memory_plus_gc=ok");
+
     // Host-call byte and output quotas fail before writing attacker-controlled output.
     limits = limits_default();
     limits.max_host_call_bytes = 8;

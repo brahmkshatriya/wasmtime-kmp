@@ -50,7 +50,7 @@ internal actual fun createPlatformWasmtimeInstance(
     return JniWasmtimeInstance(handle, httpBridge)
 }
 
-private fun List<WasmValueType>.toKindArray(): IntArray =
+internal fun List<WasmValueType>.toKindArray(): IntArray =
     IntArray(size) { index -> this[index].ordinal }
 
 private class JniHandle(initial: Long) {
@@ -58,6 +58,11 @@ private class JniHandle(initial: Long) {
 
     fun <T> withOpen(block: (Long) -> T): T = synchronized(this) {
         check(value != 0L) { "native handle is closed" }
+        block(value)
+    }
+
+    fun withOpenIfAlive(block: (Long) -> Unit): Unit = synchronized(this) {
+        if (value == 0L) return@synchronized
         block(value)
     }
 
@@ -146,6 +151,12 @@ private class JniWasmtimeInstance(
 
     override fun resolveMemory(exportName: String): PlatformWasmtimeMemory =
         JniWasmtimeMemory(handle, exportName).also { it.size() }
+
+    override fun setExecutionDeadlinePaused(paused: Boolean) {
+        handle.withOpenIfAlive { current ->
+            NativeWasmtime.nativeSetDeadlinePaused(current, paused)
+        }
+    }
 
     override fun close() = handle.close(NativeWasmtime::nativeClose)
 }

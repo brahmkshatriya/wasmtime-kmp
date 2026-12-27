@@ -348,9 +348,27 @@ int wasmtime_kmp_caller_memory_write(
     char **error_out
 );
 
+void wasmtime_kmp_instance_set_deadline_paused(
+    wasmtime_kmp_instance_t *instance,
+    int paused
+);
+
 void wasmtime_kmp_close(wasmtime_kmp_instance_t *instance);
 void wasmtime_kmp_module_close(wasmtime_kmp_module_t *module);
 void wasmtime_kmp_string_free(char *string);
+
+int wasmtime_kmp_runtime_modules_cached(
+    const wasmtime_kmp_linked_module_t *runtime_modules,
+    size_t runtime_module_count,
+    int epoch_interruption_enabled
+);
+
+int wasmtime_kmp_preload_runtime_modules(
+    const wasmtime_kmp_linked_module_t *runtime_modules,
+    size_t runtime_module_count,
+    int epoch_interruption_enabled,
+    char **error_out
+);
 
 #ifdef __cplusplus
 }

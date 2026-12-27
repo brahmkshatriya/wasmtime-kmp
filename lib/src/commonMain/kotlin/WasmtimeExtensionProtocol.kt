@@ -1,14 +1,24 @@
 package dev.brahmkshatriya.wasmtime
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.yield
+import kotlin.concurrent.atomics.AtomicInt
+import kotlin.concurrent.atomics.ExperimentalAtomicApi
+import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.TimeSource
 
@@ -36,6 +46,13 @@ interface WasmtimeExtensionTransport {
      */
     fun invokeSync(methodId: Int, arguments: ByteArray = ByteArray(0)): ByteArray =
         error("Synchronous extension invocation is not supported by this transport")
+
+    /**
+     * Temporarily pauses execution-deadline enforcement for active and subsequent calls on this
+     * transport (for example while awaiting interactive user input). Close the returned handle
+     * to resume the deadline. Transports without a pauseable deadline return `null`.
+     */
+    fun pauseExecutionDeadline(): AutoCloseable? = null
 
     /** Releases any reusable Wasm instance owned by this transport. */
     fun close() {}
@@ -119,11 +136,72 @@ fun createWasmtimeExtensionTransport(
         }
     }
 
-    val instance = Wasmtime.load(
+    return createLocalExtensionTransport(
         wasm = wasm,
         limits = limits,
         httpHandler = router,
+        router = router,
         storage = services.effectiveStorage(),
+        runtime = runtime,
+        manifest = manifest,
+        services = services,
+        maxArgumentBytes = maxArgumentBytes,
+        maxResultBytes = maxResultBytes,
+    )
+}
+
+/**
+ * Creates a raw local [WasmtimeExtensionTransport] that forwards all host capability calls
+ * (HTTP, WebSockets, sockets, remote resources, logs) directly to [httpHandler] without wrapping
+ * them in an in-process [WasmtimeHostServices] router. Intended for out-of-process worker hosts.
+ */
+fun createRawWasmtimeExtensionTransport(
+    wasm: ByteArray,
+    limits: WasmtimeLimits = WasmtimeLimits(),
+    httpHandler: WasmtimeHttpHandler? = null,
+    storage: WasmtimeStorage? = null,
+    runtime: WasmtimeRuntime? = null,
+    maxArgumentBytes: Int = limits.maxHostCallBytes,
+    maxResultBytes: Int = 16 * 1024 * 1024,
+): WasmtimeExtensionTransport {
+    require(wasm.isNotEmpty()) { "wasm must not be empty" }
+    require(limits.maxModuleBytes == 0 || wasm.size <= limits.maxModuleBytes) {
+        "wasm module is too large: ${wasm.size} > ${limits.maxModuleBytes} bytes"
+    }
+    validateRuntimeModuleSizes(limits, runtime)
+    require(maxArgumentBytes >= 0) { "maxArgumentBytes must be >= 0" }
+    require(maxResultBytes >= 0) { "maxResultBytes must be >= 0" }
+    return createLocalExtensionTransport(
+        wasm = wasm,
+        limits = limits,
+        httpHandler = httpHandler,
+        router = null,
+        storage = storage,
+        runtime = runtime,
+        manifest = null,
+        services = WasmtimeHostServices(),
+        maxArgumentBytes = maxArgumentBytes,
+        maxResultBytes = maxResultBytes,
+    )
+}
+
+private fun createLocalExtensionTransport(
+    wasm: ByteArray,
+    limits: WasmtimeLimits,
+    httpHandler: WasmtimeHttpHandler?,
+    router: WasmtimeHostServiceRouter?,
+    storage: WasmtimeStorage?,
+    runtime: WasmtimeRuntime?,
+    manifest: WasmtimeExtensionManifest?,
+    services: WasmtimeHostServices,
+    maxArgumentBytes: Int,
+    maxResultBytes: Int,
+): WasmtimeExtensionTransport {
+    val instance = Wasmtime.load(
+        wasm = wasm,
+        limits = limits,
+        httpHandler = httpHandler,
+        storage = storage,
         runtime = runtime,
     )
     try {
@@ -157,6 +235,9 @@ private class LocalWasmtimeExtensionTransport(
     private val maxResultBytes: Int,
 ) : WasmtimeServiceAwareTransport {
     private val callGate = Mutex()
+    private val executionDeadline = PauseableExecutionDeadline { paused ->
+        instance.setExecutionDeadlinePaused(paused)
+    }
     override val supportsPersistentResources: Boolean = true
 
     override suspend fun invoke(methodId: Int, arguments: ByteArray): ByteArray =
@@ -199,12 +280,14 @@ private class LocalWasmtimeExtensionTransport(
 
     private suspend fun executeExtensionCall(methodId: Int, arguments: ByteArray): ByteArray =
         if (limits.maxExecutionMillis > 0) {
-            withTimeout(limits.maxExecutionMillis.milliseconds) {
+            executionDeadline.withDeadline(limits.maxExecutionMillis.milliseconds) {
                 instance.callExtension(methodId, arguments, maxArgumentBytes, maxResultBytes)
             }
         } else {
             instance.callExtension(methodId, arguments, maxArgumentBytes, maxResultBytes)
         }
+
+    override fun pauseExecutionDeadline(): AutoCloseable = executionDeadline.pause()
 
     override fun invokeSync(methodId: Int, arguments: ByteArray): ByteArray {
         check(callGate.tryLock()) {
@@ -233,6 +316,134 @@ private class LocalWasmtimeExtensionTransport(
             router?.closeSync()
         } finally {
             instance.close()
+        }
+    }
+}
+
+@OptIn(ExperimentalAtomicApi::class)
+internal class PauseableExecutionDeadline(
+    private val onPauseStateChanged: (Boolean) -> Unit = {},
+) {
+    private val stateLock = AtomicInt(0)
+    private var pauseDepth: Int = 0
+    private val activeBudgets = mutableListOf<ActiveBudget>()
+
+    fun pause(): AutoCloseable {
+        withStateLock {
+            val enteredPause = pauseDepth == 0
+            pauseDepth++
+            if (enteredPause) {
+                activeBudgets.forEach(ActiveBudget::pauseLocked)
+                onPauseStateChanged(true)
+            }
+        }
+        val released = AtomicInt(0)
+        return AutoCloseable {
+            if (!released.compareAndSet(0, 1)) return@AutoCloseable
+            withStateLock {
+                if (pauseDepth <= 0) return@withStateLock
+                pauseDepth--
+                if (pauseDepth == 0) {
+                    activeBudgets.forEach(ActiveBudget::resumeLocked)
+                    onPauseStateChanged(false)
+                }
+            }
+        }
+    }
+
+    suspend fun <T> withDeadline(budget: Duration, block: suspend () -> T): T {
+        if (budget <= Duration.ZERO) return block()
+        val tracker = ActiveBudget(budget)
+        withStateLock {
+            if (pauseDepth > 0) tracker.runningSince = null
+            activeBudgets.add(tracker)
+        }
+        return try {
+            runWithWatchdog(budget, tracker, block)
+        } finally {
+            withStateLock { activeBudgets.remove(tracker) }
+        }
+    }
+
+    private suspend fun <T> runWithWatchdog(
+        budget: Duration,
+        tracker: ActiveBudget,
+        block: suspend () -> T,
+    ): T = coroutineScope {
+        val expired = AtomicInt(0)
+        val work = async(start = CoroutineStart.UNDISPATCHED) { block() }
+        if (work.isCompleted) return@coroutineScope work.await()
+        val watchdog = launch(start = CoroutineStart.UNDISPATCHED) {
+            watchBudget(tracker)
+            expired.store(1)
+            work.cancel(DeadlineExpiredCancellation(budget))
+        }
+        try {
+            work.await()
+        } catch (cancelled: CancellationException) {
+            if (expired.load() != 0 && currentCoroutineContext().isActive) {
+                throw WasmtimeTimeoutException("Wasmtime execution deadline exceeded after $budget")
+            }
+            throw cancelled
+        } finally {
+            watchdog.cancel()
+        }
+    }
+
+    private suspend fun watchBudget(tracker: ActiveBudget) {
+        while (true) {
+            val (remaining, wakeup) = withStateLock { tracker.snapshotLocked() }
+            if (remaining == null) {
+                wakeup.await()
+                continue
+            }
+            if (remaining <= Duration.ZERO) return
+            withTimeoutOrNull(remaining) { wakeup.await() }
+        }
+    }
+
+    private inline fun <T> withStateLock(block: () -> T): T {
+        while (!stateLock.compareAndSet(0, 1)) {
+            // Critical sections touch only in-memory counters and deferred signals.
+        }
+        try {
+            return block()
+        } finally {
+            stateLock.store(0)
+        }
+    }
+
+    private class DeadlineExpiredCancellation(budget: Duration) :
+        CancellationException("Wasmtime execution deadline exceeded after $budget")
+
+    private class ActiveBudget(
+        var remaining: Duration,
+    ) {
+        var runningSince: TimeSource.Monotonic.ValueTimeMark? = TimeSource.Monotonic.markNow()
+        var wakeup: CompletableDeferred<Unit> = CompletableDeferred()
+
+        fun pauseLocked() {
+            val started = runningSince ?: return
+            remaining -= started.elapsedNow()
+            runningSince = null
+            signalLocked()
+        }
+
+        fun resumeLocked() {
+            if (runningSince != null) return
+            runningSince = TimeSource.Monotonic.markNow()
+            signalLocked()
+        }
+
+        fun snapshotLocked(): Pair<Duration?, CompletableDeferred<Unit>> {
+            val started = runningSince ?: return null to wakeup
+            return (remaining - started.elapsedNow()) to wakeup
+        }
+
+        private fun signalLocked() {
+            val previous = wakeup
+            wakeup = CompletableDeferred()
+            previous.complete(Unit)
         }
     }
 }

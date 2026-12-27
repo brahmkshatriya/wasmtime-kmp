@@ -130,35 +130,104 @@ int wasmtime_kmp_function_try_retain(wasmtime_kmp_func_i32_2_t *function) {
 
 
 
-static wasmtime_kmp_module_t *wasmtime_kmp_compile_internal(
-    const uint8_t *wasm,
-    size_t wasm_len,
+void wkmp_trim_heap(void) {
+#if defined(__GLIBC__)
+    malloc_trim(0);
+#endif
+}
+
+void wkmp_run_gc(wasmtime_context_t *context) {
+#ifdef WASMTIME_FEATURE_GC
+    if (context == NULL) return;
+    wasmtime_error_t *gc_error = wasmtime_context_gc(context);
+    if (gc_error != NULL) wasmtime_error_delete(gc_error);
+#else
+    (void) context;
+#endif
+}
+
+static int wkmp_linked_cache_disabled(void) {
+    const char *env = getenv("WASMTIME_KMP_DISABLE_LINKED_CACHE");
+    return env != NULL && env[0] != '\0' && strcmp(env, "0") != 0;
+}
+
+static pthread_mutex_t g_shared_engine_mutex = PTHREAD_MUTEX_INITIALIZER;
+static wkmp_shared_engine_t *g_shared_engines[2] = {NULL, NULL};
+
+static void wkmp_shared_engine_destroy(wkmp_shared_engine_t *shared) {
+    if (shared == NULL) return;
+    if (shared->epoch_sync_initialized) {
+        pthread_mutex_lock(&shared->epoch_mutex);
+        shared->epoch_stop = 1;
+        pthread_cond_broadcast(&shared->epoch_cond);
+        pthread_mutex_unlock(&shared->epoch_mutex);
+        if (shared->epoch_thread_started) pthread_join(shared->epoch_thread, NULL);
+        pthread_cond_destroy(&shared->epoch_cond);
+        pthread_mutex_destroy(&shared->epoch_mutex);
+    }
+    if (shared->cache_mutex_initialized) {
+        for (size_t i = 0; i < shared->linked_cache_count; i++) {
+            if (shared->linked_cache[i].module != NULL) {
+                wasmtime_module_delete(shared->linked_cache[i].module);
+            }
+        }
+        pthread_mutex_destroy(&shared->cache_mutex);
+    }
+    if (shared->engine != NULL) wasm_engine_delete(shared->engine);
+    free(shared);
+    wkmp_trim_heap();
+}
+
+static wkmp_shared_engine_t *wkmp_shared_engine_acquire(
     int epoch_interruption_enabled,
     char **error_out
 ) {
-    if (error_out != NULL) *error_out = NULL;
+    int slot = epoch_interruption_enabled ? 1 : 0;
+    pthread_mutex_lock(&g_shared_engine_mutex);
+    wkmp_shared_engine_t *existing = g_shared_engines[slot];
+    if (existing != NULL) {
+        if (existing->refs < UINT_MAX) {
+            existing->refs++;
+            pthread_mutex_unlock(&g_shared_engine_mutex);
+            return existing;
+        }
+        pthread_mutex_unlock(&g_shared_engine_mutex);
+        wkmp_set_error(error_out, wkmp_copy_cstr("Wasmtime shared engine refcount overflow"));
+        return NULL;
+    }
 
     wasm_config_t *config = wasm_config_new();
     if (config == NULL) {
+        pthread_mutex_unlock(&g_shared_engine_mutex);
         wkmp_set_error(error_out, wkmp_copy_cstr("failed to create Wasmtime config"));
         return NULL;
     }
 
     wasmtime_config_wasm_gc_set(config, true);
-    /* Kotlin/Wasm needs GC and the core exception proposal. Shared-memory threads
-     * remain disabled in the compact build. Epoch instrumentation is selected only
-     * when execution cannot already be bounded by finite fuel. */
+    /* Kotlin/Wasm needs GC and the core exception proposal. Explicitly disable
+     * multi-memory, memory64, shared memories, and custom page sizes so an
+     * untrusted module cannot multiply linear memory across multiple memories.
+     * Epoch instrumentation is selected only when execution cannot already be
+     * bounded by finite fuel. */
     wasmtime_config_wasm_exceptions_set(config, true);
+    wasmtime_config_wasm_multi_memory_set(config, false);
+    wasmtime_config_wasm_memory64_set(config, false);
+    wasmtime_config_shared_memory_set(config, false);
+    wasmtime_config_wasm_custom_page_sizes_set(config, false);
     wasmtime_config_consume_fuel_set(config, true);
     wasmtime_config_epoch_interruption_set(config, epoch_interruption_enabled != 0);
-    /* Favor fast cold-compile over heavy Cranelift optimization passes:
-     * host-bound extensions spend their time in I/O and host calls, and
-     * OptLevel::None cuts first-run compilation while keeping backtracking
-     * regalloc so large Kotlin/Wasm functions keep compact stack frames. */
-    wasmtime_config_cranelift_opt_level_set(config, WASMTIME_OPT_LEVEL_NONE);
+    /* Optimize for compact compiled code and fast execution; compiled modules
+     * are cached on disk as .cwasm so compilation is a one-time cold cost.
+     * Disable native DWARF .eh_frame unwind registration on non-Windows targets:
+     * Wasmtime uses preserve_frame_pointers for GC and Wasm exceptions. */
+#ifndef _WIN32
+    wasmtime_config_native_unwind_info_set(config, false);
+#endif
+    wasmtime_config_cranelift_opt_level_set(config, WASMTIME_OPT_LEVEL_SPEED_AND_SIZE);
 #ifdef WASMTIME_KMP_FORCE_PULLEY
     wasmtime_error_t *target_error = wasmtime_config_target_set(config, "pulley64");
     if (target_error != NULL) {
+        pthread_mutex_unlock(&g_shared_engine_mutex);
         wkmp_set_error(error_out, wkmp_error_message(target_error));
         wasm_config_delete(config);
         return NULL;
@@ -167,43 +236,161 @@ static wasmtime_kmp_module_t *wasmtime_kmp_compile_internal(
 
     wasm_engine_t *engine = wasm_engine_new_with_config(config);
     if (engine == NULL) {
+        pthread_mutex_unlock(&g_shared_engine_mutex);
         wkmp_set_error(error_out, wkmp_copy_cstr("failed to create Wasmtime engine"));
         return NULL;
     }
 
+    wkmp_shared_engine_t *shared = calloc(1, sizeof(wkmp_shared_engine_t));
+    if (shared == NULL) {
+        pthread_mutex_unlock(&g_shared_engine_mutex);
+        wasm_engine_delete(engine);
+        wkmp_set_error(error_out, wkmp_copy_cstr("out of memory"));
+        return NULL;
+    }
+    shared->refs = 1;
+    shared->epoch_interruption_enabled = epoch_interruption_enabled != 0;
+    shared->engine = engine;
+    if (pthread_mutex_init(&shared->epoch_mutex, NULL) != 0) {
+        pthread_mutex_unlock(&g_shared_engine_mutex);
+        wkmp_shared_engine_destroy(shared);
+        wkmp_set_error(error_out, wkmp_copy_cstr("failed to initialize Wasmtime epoch mutex"));
+        return NULL;
+    }
+    if (pthread_cond_init(&shared->epoch_cond, NULL) != 0) {
+        pthread_mutex_destroy(&shared->epoch_mutex);
+        pthread_mutex_unlock(&g_shared_engine_mutex);
+        wkmp_shared_engine_destroy(shared);
+        wkmp_set_error(error_out, wkmp_copy_cstr("failed to initialize Wasmtime epoch condition"));
+        return NULL;
+    }
+    shared->epoch_sync_initialized = 1;
+    if (pthread_mutex_init(&shared->cache_mutex, NULL) != 0) {
+        pthread_mutex_unlock(&g_shared_engine_mutex);
+        wkmp_shared_engine_destroy(shared);
+        wkmp_set_error(error_out, wkmp_copy_cstr("failed to initialize Wasmtime module cache mutex"));
+        return NULL;
+    }
+    shared->cache_mutex_initialized = 1;
+    g_shared_engines[slot] = shared;
+    pthread_mutex_unlock(&g_shared_engine_mutex);
+    return shared;
+}
+
+static void wkmp_shared_engine_release(wkmp_shared_engine_t *shared) {
+    if (shared == NULL) return;
+    int slot = shared->epoch_interruption_enabled ? 1 : 0;
+    pthread_mutex_lock(&g_shared_engine_mutex);
+    if (shared->refs > 1) {
+        shared->refs--;
+        pthread_mutex_unlock(&g_shared_engine_mutex);
+        return;
+    }
+    shared->refs = 0;
+    if (g_shared_engines[slot] == shared) {
+        g_shared_engines[slot] = NULL;
+    }
+    pthread_mutex_unlock(&g_shared_engine_mutex);
+    wkmp_shared_engine_destroy(shared);
+}
+
+static wasmtime_error_t *wkmp_shared_engine_load_linked_module(
+    wkmp_shared_engine_t *shared,
+    const uint8_t *wasm,
+    size_t wasm_len,
+    const char *cache_dir,
+    int *wrote_cache_out,
+    wasmtime_module_t **out
+) {
+    int disable_linked_cache = wkmp_linked_cache_disabled();
+    char hash[65];
+    if (!disable_linked_cache) {
+        wkmp_sha256_hex(wasm, wasm_len, hash);
+
+        pthread_mutex_lock(&shared->cache_mutex);
+        for (size_t i = 0; i < shared->linked_cache_count; i++) {
+            if (memcmp(shared->linked_cache[i].hash, hash, 65) == 0) {
+                wasmtime_module_t *cloned = wasmtime_module_clone(shared->linked_cache[i].module);
+                pthread_mutex_unlock(&shared->cache_mutex);
+                if (cloned != NULL) {
+                    *out = cloned;
+                    return NULL;
+                }
+                break;
+            }
+        }
+        pthread_mutex_unlock(&shared->cache_mutex);
+    }
+
+    wasmtime_module_t *compiled = NULL;
+    wasmtime_error_t *error = wkmp_module_load_or_compile(
+        shared->engine,
+        wasm,
+        wasm_len,
+        cache_dir,
+        shared->epoch_interruption_enabled,
+        0,
+        wrote_cache_out,
+        &compiled
+    );
+    if (error != NULL) return error;
+
+    if (!disable_linked_cache) {
+        pthread_mutex_lock(&shared->cache_mutex);
+        int exists = 0;
+        for (size_t i = 0; i < shared->linked_cache_count; i++) {
+            if (memcmp(shared->linked_cache[i].hash, hash, 65) == 0) {
+                exists = 1;
+                break;
+            }
+        }
+        if (!exists && shared->linked_cache_count < WKMP_LINKED_MODULE_CACHE_MAX) {
+            wasmtime_module_t *cached = wasmtime_module_clone(compiled);
+            if (cached != NULL) {
+                memcpy(shared->linked_cache[shared->linked_cache_count].hash, hash, 65);
+                shared->linked_cache[shared->linked_cache_count].module = cached;
+                shared->linked_cache_count++;
+            }
+        }
+        pthread_mutex_unlock(&shared->cache_mutex);
+    }
+    *out = compiled;
+    return NULL;
+}
+
+static wasmtime_kmp_module_t *wasmtime_kmp_compile_internal(
+    const uint8_t *wasm,
+    size_t wasm_len,
+    int epoch_interruption_enabled,
+    char **error_out
+) {
+    if (error_out != NULL) *error_out = NULL;
+
+    wkmp_shared_engine_t *shared = wkmp_shared_engine_acquire(
+        epoch_interruption_enabled, error_out
+    );
+    if (shared == NULL) return NULL;
+
     wasmtime_kmp_module_t *out = calloc(1, sizeof(wasmtime_kmp_module_t));
     if (out == NULL) {
-        wasm_engine_delete(engine);
+        wkmp_shared_engine_release(shared);
         wkmp_set_error(error_out, wkmp_copy_cstr("out of memory"));
         return NULL;
     }
     atomic_init(&out->refs, 1);
     atomic_init(&out->closing, 0);
-    if (pthread_mutex_init(&out->epoch_mutex, NULL) != 0) {
-        wasm_engine_delete(engine);
-        free(out);
-        wkmp_set_error(error_out, wkmp_copy_cstr("failed to initialize Wasmtime epoch mutex"));
-        return NULL;
-    }
-    if (pthread_cond_init(&out->epoch_cond, NULL) != 0) {
-        pthread_mutex_destroy(&out->epoch_mutex);
-        wasm_engine_delete(engine);
-        free(out);
-        wkmp_set_error(error_out, wkmp_copy_cstr("failed to initialize Wasmtime epoch condition"));
-        return NULL;
-    }
-    out->epoch_sync_initialized = 1;
     out->epoch_interruption_enabled = epoch_interruption_enabled != 0;
-    out->engine = engine;
+    out->shared_engine = shared;
     out->cache_dir = wkmp_default_module_cache_dir();
     if (out->cache_dir != NULL) wkmp_module_cache_prune(out->cache_dir);
 
     wasmtime_error_t *error = wkmp_module_load_or_compile(
-        engine, wasm, wasm_len, out->cache_dir, out->epoch_interruption_enabled, 1, NULL, &out->module
+        shared->engine, wasm, wasm_len, out->cache_dir, out->epoch_interruption_enabled, 1, NULL, &out->module
     );
     if (error != NULL) {
         wkmp_set_error(error_out, wkmp_error_message(error));
         wasmtime_kmp_module_close(out);
+        wkmp_trim_heap();
         return NULL;
     }
 
@@ -212,6 +399,7 @@ static wasmtime_kmp_module_t *wasmtime_kmp_compile_internal(
     out->has_imports = imports.size > 0;
     wasm_importtype_vec_delete(&imports);
 
+    wkmp_trim_heap();
     return out;
 }
 
@@ -227,7 +415,7 @@ wasmtime_kmp_module_t *wasmtime_kmp_compile(
 }
 
 static int instantiate_linked_module(
-    wasm_engine_t *engine,
+    wkmp_shared_engine_t *shared_engine,
     wasmtime_kmp_instance_t *instance,
     wasmtime_context_t *context,
     const wasmtime_kmp_linked_module_t *linked,
@@ -241,13 +429,11 @@ static int instantiate_linked_module(
     }
 
     wasmtime_module_t *compiled = NULL;
-    wasmtime_error_t *error = wkmp_module_load_or_compile(
-        engine,
+    wasmtime_error_t *error = wkmp_shared_engine_load_linked_module(
+        shared_engine,
         linked->wasm,
         linked->wasm_len,
         cache_dir,
-        instance->module_owner->epoch_interruption_enabled,
-        0,
         wrote_cache_out,
         &compiled
     );
@@ -358,6 +544,7 @@ wasmtime_kmp_instance_t *wasmtime_kmp_instantiate_with_runtime_and_imports(
     atomic_init(&out->refs, 1);
     atomic_init(&out->closing, 0);
     atomic_init(&out->busy, 0);
+    atomic_init(&out->deadline_pause_lock, 0);
     out->module_owner = module;
     out->max_execution_millis = limits->max_execution_millis > 0
         ? (uint64_t) limits->max_execution_millis : 0;
@@ -381,23 +568,23 @@ wasmtime_kmp_instance_t *wasmtime_kmp_instantiate_with_runtime_and_imports(
     out->max_http_response_bytes = limits->max_http_response_bytes > 0
         ? (size_t) limits->max_http_response_bytes : 0;
 
-    out->store = wasmtime_store_new(module->engine, NULL, NULL);
+    out->store = wasmtime_store_new(module->shared_engine->engine, NULL, NULL);
     if (out->store == NULL) {
         wkmp_set_error(error_out, wkmp_copy_cstr("failed to create Wasmtime store"));
         wasmtime_kmp_close(out);
         return NULL;
     }
 
-    if (limits->max_memory_bytes > 0 || limits->max_table_elements > 0) {
-        wasmtime_store_limiter(
-            out->store,
-            limits->max_memory_bytes > 0 ? limits->max_memory_bytes : -1,
-            limits->max_table_elements > 0 ? limits->max_table_elements : -1,
-            32,
-            32,
-            32
-        );
-    }
+    int64_t max_instances = (int64_t) runtime_module_count + 2;
+    if (max_instances < 4) max_instances = 4;
+    wasmtime_store_limiter(
+        out->store,
+        limits->max_memory_bytes > 0 ? limits->max_memory_bytes : -1,
+        limits->max_table_elements > 0 ? limits->max_table_elements : -1,
+        max_instances,
+        4,
+        1
+    );
 
     wasmtime_context_t *context = wasmtime_store_context(out->store);
     wasmtime_error_t *error = NULL;
@@ -457,10 +644,12 @@ wasmtime_kmp_instance_t *wasmtime_kmp_instantiate_with_runtime_and_imports(
             wasmtime_kmp_close(out);
             return NULL;
         }
+        wkmp_run_gc(context);
+        wkmp_trim_heap();
         return out;
     }
 
-    out->linker = wasmtime_linker_new(module->engine);
+    out->linker = wasmtime_linker_new(module->shared_engine->engine);
     if (out->linker == NULL) {
         wkmp_set_error(error_out, wkmp_copy_cstr("failed to create Wasmtime linker"));
         wasmtime_kmp_close(out);
@@ -513,7 +702,7 @@ wasmtime_kmp_instance_t *wasmtime_kmp_instantiate_with_runtime_and_imports(
     int wrote_linked_cache = 0;
     for (size_t index = 0; index < runtime_module_count; index++) {
         if (!instantiate_linked_module(
-                module->engine,
+                module->shared_engine,
                 out,
                 context,
                 &runtime_modules[index],
@@ -563,6 +752,21 @@ wasmtime_kmp_instance_t *wasmtime_kmp_instantiate_with_runtime_and_imports(
         return NULL;
     }
 
+    /* Capture <kotlin>.memory once, then immediately free the linker's large
+     * multi-module symbol table rather than pinning it for the instance's lifetime. */
+    wasmtime_extern_t kotlin_mem;
+    if (wasmtime_linker_get(out->linker, context, "<kotlin>", 8, "memory", 6, &kotlin_mem)) {
+        if (kotlin_mem.kind == WASMTIME_EXTERN_MEMORY) {
+            out->kotlin_memory = kotlin_mem.of.memory;
+            out->has_kotlin_memory = 1;
+        }
+        wasmtime_extern_delete(&kotlin_mem);
+    }
+    wasmtime_linker_delete(out->linker);
+    out->linker = NULL;
+
+    wkmp_run_gc(context);
+    wkmp_trim_heap();
     return out;
 }
 
@@ -784,6 +988,7 @@ static void wasmtime_kmp_instance_destroy(wasmtime_kmp_instance_t *instance) {
         wasmtime_kmp_module_release(instance->module_owner);
     }
     free(instance);
+    wkmp_trim_heap();
 }
 
 void wasmtime_kmp_instance_release(wasmtime_kmp_instance_t *instance) {
@@ -805,19 +1010,11 @@ void wasmtime_kmp_close(wasmtime_kmp_instance_t *instance) {
 }
 
 static void wasmtime_kmp_module_destroy(wasmtime_kmp_module_t *module) {
-    if (module->epoch_sync_initialized) {
-        pthread_mutex_lock(&module->epoch_mutex);
-        module->epoch_stop = 1;
-        pthread_cond_broadcast(&module->epoch_cond);
-        pthread_mutex_unlock(&module->epoch_mutex);
-        if (module->epoch_thread_started) pthread_join(module->epoch_thread, NULL);
-        pthread_cond_destroy(&module->epoch_cond);
-        pthread_mutex_destroy(&module->epoch_mutex);
-    }
     if (module->module != NULL) wasmtime_module_delete(module->module);
-    if (module->engine != NULL) wasm_engine_delete(module->engine);
+    if (module->shared_engine != NULL) wkmp_shared_engine_release(module->shared_engine);
     free(module->cache_dir);
     free(module);
+    wkmp_trim_heap();
 }
 
 void wasmtime_kmp_module_release(wasmtime_kmp_module_t *module) {
@@ -840,5 +1037,74 @@ void wasmtime_kmp_module_close(wasmtime_kmp_module_t *module) {
 
 void wasmtime_kmp_string_free(char *string) {
     free(string);
+}
+
+int wasmtime_kmp_runtime_modules_cached(
+    const wasmtime_kmp_linked_module_t *runtime_modules,
+    size_t runtime_module_count,
+    int epoch_interruption_enabled
+) {
+    char *cache_dir = wkmp_default_module_cache_dir();
+    if (cache_dir == NULL) return 0;
+    int all_cached = 1;
+    for (size_t i = 0; i < runtime_module_count; i++) {
+        const wasmtime_kmp_linked_module_t *linked = &runtime_modules[i];
+        if (linked->wasm == NULL || linked->wasm_len == 0
+            || !wkmp_module_cache_exists(cache_dir, linked->wasm, linked->wasm_len, epoch_interruption_enabled)) {
+            all_cached = 0;
+            break;
+        }
+    }
+    free(cache_dir);
+    return all_cached;
+}
+
+int wasmtime_kmp_preload_runtime_modules(
+    const wasmtime_kmp_linked_module_t *runtime_modules,
+    size_t runtime_module_count,
+    int epoch_interruption_enabled,
+    char **error_out
+) {
+    if (error_out != NULL) *error_out = NULL;
+    wkmp_shared_engine_t *shared = wkmp_shared_engine_acquire(
+        epoch_interruption_enabled, error_out
+    );
+    if (shared == NULL) return 0;
+
+    char *cache_dir = wkmp_default_module_cache_dir();
+    int wrote_cache = 0;
+    for (size_t i = 0; i < runtime_module_count; i++) {
+        const wasmtime_kmp_linked_module_t *linked = &runtime_modules[i];
+        if (linked->name == NULL || linked->wasm == NULL || linked->wasm_len == 0) {
+            free(cache_dir);
+            wkmp_shared_engine_release(shared);
+            wkmp_set_error(error_out, wkmp_copy_cstr("invalid linked runtime module"));
+            return 0;
+        }
+        wasmtime_module_t *compiled = NULL;
+        wasmtime_error_t *error = wkmp_shared_engine_load_linked_module(
+            shared,
+            linked->wasm,
+            linked->wasm_len,
+            cache_dir,
+            &wrote_cache,
+            &compiled
+        );
+        if (error != NULL) {
+            free(cache_dir);
+            wkmp_shared_engine_release(shared);
+            wkmp_set_error(error_out, wkmp_error_message(error));
+            return 0;
+        }
+        wasmtime_module_delete(compiled);
+    }
+    if (wrote_cache && cache_dir != NULL) {
+        wkmp_module_cache_prune(cache_dir);
+    }
+    free(cache_dir);
+    /* Intentionally keep one shared engine ref pinned so preloaded linked_cache
+     * modules remain resident in this process (e.g. for fork()-based COW workers). */
+    wkmp_trim_heap();
+    return 1;
 }
 

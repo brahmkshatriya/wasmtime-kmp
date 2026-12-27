@@ -1340,6 +1340,21 @@ Java_dev_brahmkshatriya_wasmtime_internal_NativeWasmtime_nativeFunctionClose(
 }
 
 JNIEXPORT void JNICALL
+Java_dev_brahmkshatriya_wasmtime_internal_NativeWasmtime_nativeSetDeadlinePaused(
+    JNIEnv *env,
+    jclass clazz,
+    jlong handle,
+    jboolean paused
+) {
+    (void) env;
+    (void) clazz;
+    wasmtime_kmp_instance_set_deadline_paused(
+        (wasmtime_kmp_instance_t *) (intptr_t) handle,
+        paused == JNI_TRUE ? 1 : 0
+    );
+}
+
+JNIEXPORT void JNICALL
 Java_dev_brahmkshatriya_wasmtime_internal_NativeWasmtime_nativeClose(
     JNIEnv *env,
     jclass clazz,

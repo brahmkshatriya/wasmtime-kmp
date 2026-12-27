@@ -172,7 +172,15 @@ wasmtime_kmp_func_i32_2_future_t *wasmtime_kmp_func_i32_2_call_async_start(
     }
     out->function = function;
     out->instance = instance;
-    wkmp_reset_execution_deadline(instance);
+    int is_paused = 0;
+    out->start_paused_total_ns = wkmp_instance_paused_ns_now(instance, &is_paused);
+    out->applied_paused_ns = 0;
+    out->epoch_unlimited = is_paused || instance->max_execution_millis == 0;
+    if (out->epoch_unlimited) {
+        wkmp_set_execution_deadline_unlimited(instance);
+    } else {
+        wkmp_set_execution_deadline_millis(instance, instance->max_execution_millis);
+    }
     out->deadline_ns = wkmp_execution_deadline_ns(instance->max_execution_millis);
 
     if (!instance->has_async_http) {
@@ -213,6 +221,47 @@ wasmtime_kmp_func_i32_2_future_t *wasmtime_kmp_func_i32_2_call_async_start(
     return out;
 }
 
+static int wkmp_future_sync_deadline(
+    wasmtime_kmp_func_i32_2_future_t *future,
+    char **error_out
+) {
+    if (future->deadline_ns == 0 || future->instance == NULL) return 1;
+    int is_paused = 0;
+    uint64_t paused_now = wkmp_instance_paused_ns_now(future->instance, &is_paused);
+    uint64_t call_paused = paused_now >= future->start_paused_total_ns
+        ? paused_now - future->start_paused_total_ns : 0;
+    if (is_paused) {
+        if (!future->epoch_unlimited) {
+            wkmp_set_execution_deadline_unlimited(future->instance);
+            future->epoch_unlimited = 1;
+        }
+        return 1;
+    }
+    uint64_t effective_deadline = UINT64_MAX - future->deadline_ns < call_paused
+        ? UINT64_MAX : future->deadline_ns + call_paused;
+    uint64_t now = wkmp_monotonic_now_ns();
+    if (now >= effective_deadline) {
+        if (future->future != NULL) {
+            wasmtime_call_future_delete(future->future);
+            future->future = NULL;
+            wkmp_http_request_reset(future->instance);
+        }
+        future->completed = 1;
+        wkmp_set_error(error_out, wkmp_copy_cstr("Wasmtime execution deadline exceeded"));
+        return 0;
+    }
+    if (future->epoch_unlimited || call_paused != future->applied_paused_ns) {
+        uint64_t remaining_ns = effective_deadline - now;
+        uint64_t remaining_ms =
+            (remaining_ns + UINT64_C(999999)) / UINT64_C(1000000);
+        if (remaining_ms == 0) remaining_ms = 1;
+        wkmp_set_execution_deadline_millis(future->instance, remaining_ms);
+        future->applied_paused_ns = call_paused;
+        future->epoch_unlimited = 0;
+    }
+    return 1;
+}
+
 int wasmtime_kmp_func_i32_2_call_async_poll(
     wasmtime_kmp_func_i32_2_future_t *future,
     int32_t *result_out,
@@ -225,14 +274,7 @@ int wasmtime_kmp_func_i32_2_call_async_poll(
     }
 
     if (!future->completed) {
-        if (wkmp_execution_deadline_expired(future->deadline_ns)) {
-            if (future->future != NULL) {
-                wasmtime_call_future_delete(future->future);
-                future->future = NULL;
-                if (future->instance != NULL) wkmp_http_request_reset(future->instance);
-            }
-            future->completed = 1;
-            wkmp_set_error(error_out, wkmp_copy_cstr("Wasmtime execution deadline exceeded"));
+        if (!wkmp_future_sync_deadline(future, error_out)) {
             return -1;
         }
         if (future->future == NULL || !wasmtime_call_future_poll(future->future)) {
@@ -260,6 +302,12 @@ int wasmtime_kmp_func_i32_2_call_async_poll(
         return -1;
     }
 
+    if (future->instance != NULL && future->instance->store != NULL) {
+        uint32_t calls = ++future->instance->completed_calls;
+        if (calls == 2 || (calls % 16) == 0) {
+            wkmp_run_gc(wasmtime_store_context(future->instance->store));
+        }
+    }
     *result_out = future->result.of.i32;
     return 1;
 }
@@ -624,6 +672,11 @@ int wkmp_instance_export_memory(
     if (!wasmtime_instance_export_get(
             context, &instance->instance, export_name, strlen(export_name), &item
         )) {
+        if (strcmp(export_name, "memory") == 0 && instance->has_kotlin_memory) {
+            *memory_out = instance->kotlin_memory;
+            *context_out = context;
+            return 1;
+        }
         if (strcmp(export_name, "memory") != 0
             || instance->linker == NULL
             || !wasmtime_linker_get(instance->linker, context, "<kotlin>", 8, "memory", 6, &item)) {

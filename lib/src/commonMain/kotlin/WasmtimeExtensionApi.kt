@@ -295,6 +295,32 @@ data class WasmtimeHostServices(
     }
 
     internal fun effectiveStorage(): WasmtimeStorage? = storage?.toMount()
+
+    /** Creates a standalone [WasmtimeHostServiceDispatcher] for out-of-process worker bridging. */
+    fun createServiceDispatcher(extensionId: String? = null): WasmtimeHostServiceDispatcher =
+        WasmtimeHostServiceDispatcher(createServiceRouter(extensionId))
+}
+
+/**
+ * Public handle over [WasmtimeHostServices]'s multiplexed request router so out-of-process hosts
+ * can forward guest HTTP, WebSocket, socket, log, resource, and host-callback requests without
+ * duplicating protocol routing.
+ */
+class WasmtimeHostServiceDispatcher internal constructor(
+    private val router: WasmtimeHostServiceRouter?,
+) : WasmtimeHttpHandler, AutoCloseable {
+    override suspend fun execute(request: WasmtimeHttpRequest): WasmtimeHttpResponse {
+        val activeRouter = router ?: return WasmtimeHttpResponse(501)
+        return activeRouter.execute(request)
+    }
+
+    suspend fun closeAsync() {
+        router?.closeAll()
+    }
+
+    override fun close() {
+        router?.closeSync()
+    }
 }
 
 @OptIn(ExperimentalAtomicApi::class)
@@ -1076,6 +1102,12 @@ class WasmtimeLoadedExtension<T> internal constructor(
     fun remoteStream(handle: Long): WasmtimeRemoteStream =
         WasmtimeRemoteStream(transport, handle)
 
+    /**
+     * Temporarily pauses execution-deadline enforcement for this extension while the host awaits
+     * interactive user input. Close the returned handle to resume the deadline.
+     */
+    fun pauseExecutionDeadline(): AutoCloseable? = transport.pauseExecutionDeadline()
+
     /** Runs the guest `onUnload()` lifecycle hook, then releases the transport. */
     suspend fun shutdown() {
         if (closed.load() != 0 || !shuttingDown.compareAndSet(0, 1)) return
@@ -1181,11 +1213,39 @@ suspend fun <T> loadWasmtimeExtension(
         maxArgumentBytes = maxArgumentBytes,
         maxResultBytes = maxResultBytes,
     )
+    return loadWasmtimeExtensionWithTransport(
+        transport = transport,
+        manifest = manifest,
+        logger = services.logger,
+        proxyFactory = proxyFactory,
+    )
+}
+
+/**
+ * Runs the standard guest `onLoad()` lifecycle hook over a caller-supplied [transport] (for example
+ * an out-of-process IPC transport) and wraps it in a [WasmtimeLoadedExtension].
+ */
+suspend fun <T> loadWasmtimeExtensionWithTransport(
+    transport: WasmtimeExtensionTransport,
+    manifest: WasmtimeExtensionManifest? = null,
+    logger: WasmtimeExtensionLogger? = null,
+    closeHostServices: (suspend () -> Unit)? = null,
+    proxyFactory: (WasmtimeExtensionTransport) -> T,
+): WasmtimeLoadedExtension<T> {
+    val effectiveTransport = if (closeHostServices != null && transport !is WasmtimeServiceAwareTransport) {
+        object : WasmtimeServiceAwareTransport, WasmtimeExtensionTransport by transport {
+            override suspend fun closeHostServices() {
+                closeHostServices.invoke()
+            }
+        }
+    } else {
+        transport
+    }
     try {
-        transport.invoke(EXTENSION_ON_LOAD_METHOD)
+        effectiveTransport.invoke(EXTENSION_ON_LOAD_METHOD)
     } catch (failure: Throwable) {
-        transport.close()
-        services.logger?.log(
+        effectiveTransport.close()
+        logger?.log(
             WasmtimeExtensionLogEvent(
                 manifest?.id,
                 WasmtimeExtensionLogEvent.Level.Error,
@@ -1195,7 +1255,7 @@ suspend fun <T> loadWasmtimeExtension(
         )
         throw failure
     }
-    return WasmtimeLoadedExtension(proxyFactory(transport), manifest, transport, services.logger)
+    return WasmtimeLoadedExtension(proxyFactory(effectiveTransport), manifest, effectiveTransport, logger)
 }
 
 /** Test helper that guarantees the extension transport is closed after [block]. */

@@ -251,3 +251,32 @@ http_execute = module(
     ]),
 )
 (OUT / 'http-response.wasm').write_bytes(http_execute)
+
+# Multi-memory bomb: 32 memories x 2048 pages (128 MiB each = 4 GiB total) with a start function.
+multi_memory_bomb = module(
+    type_section([func_type([], ())]),
+    function_section([0]),
+    section(5, uleb(32) + (b'\x01' + uleb(2048) + uleb(2048)) * 32),
+    section(8, uleb(0)),
+    code_section([b'\x0b']),
+)
+(OUT / 'multi-memory-bomb.wasm').write_bytes(multi_memory_bomb)
+
+# Multi-table bomb: declares 8 tables (above the store table count cap).
+multi_table_bomb = module(
+    section(4, uleb(8) + (bytes([FUNCREF]) + b'\x00' + uleb(1)) * 8),
+)
+(OUT / 'multi-table-bomb.wasm').write_bytes(multi_table_bomb)
+
+# Valid module combining 1 linear memory AND Wasm-GC allocations (like Kotlin/Wasm).
+memory_plus_gc = module(
+    type_section([
+        b'\x5e' + bytes([I32, 1]),  # mutable (array i32) type index 0
+        func_type([I32, I32]),      # run type index 1
+    ]),
+    function_section([1]),
+    memory_section(1),
+    export_section([export('memory', 2, 0), export('run', 0, 0)]),
+    code_section([local_get(0) + b'\xfb\x07\x00' + b'\xfb\x0f' + b'\x0b']),
+)
+(OUT / 'memory-plus-gc.wasm').write_bytes(memory_plus_gc)

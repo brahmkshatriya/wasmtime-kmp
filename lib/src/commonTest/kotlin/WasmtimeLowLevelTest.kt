@@ -224,7 +224,37 @@ class WasmtimeLowLevelTest {
             instance.close()
         }
     }
+
+    @Test
+    fun rejectsMultiMemoryAndMultiTableModules() {
+        assertFails {
+            val instance = Wasmtime.load(
+                wasm = MULTI_MEMORY_WASM,
+                limits = WasmtimeLimits(maxMemoryBytes = 128L * 1024 * 1024, fuel = 1_000_000),
+            )
+            instance.close()
+        }
+        assertFails {
+            val instance = Wasmtime.load(
+                wasm = MULTI_TABLE_WASM,
+                limits = WasmtimeLimits(fuel = 1_000_000),
+            )
+            instance.close()
+        }
+    }
 }
+
+private val MULTI_MEMORY_WASM: ByteArray =
+    "0061736d01000000050702010101010101"
+        .chunked(2)
+        .map { it.toInt(16).toByte() }
+        .toByteArray()
+
+private val MULTI_TABLE_WASM: ByteArray =
+    "0061736d01000000041005700001700001700001700001700001"
+        .chunked(2)
+        .map { it.toInt(16).toByte() }
+        .toByteArray()
 
 private val C_ABI_WASM: ByteArray =
     """

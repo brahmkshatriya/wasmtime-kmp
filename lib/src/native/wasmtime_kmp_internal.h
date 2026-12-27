@@ -25,20 +25,26 @@
 #include <stdatomic.h>
 #include <limits.h>
 #include <pthread.h>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 
 #include "windows_compat.h"
 
 #include <wasmtime.h>
 #include <wasmtime/async.h>
 
-struct wasmtime_kmp_module {
-    atomic_uint refs;
-    atomic_int closing;
-    wasm_engine_t *engine;
+#define WKMP_LINKED_MODULE_CACHE_MAX 64
+
+typedef struct wkmp_cached_linked_module {
+    char hash[65];
     wasmtime_module_t *module;
-    char *cache_dir;
-    int has_imports;
+} wkmp_cached_linked_module_t;
+
+typedef struct wkmp_shared_engine {
+    unsigned refs;
     int epoch_interruption_enabled;
+    wasm_engine_t *engine;
     pthread_mutex_t epoch_mutex;
     pthread_cond_t epoch_cond;
     pthread_t epoch_thread;
@@ -46,6 +52,20 @@ struct wasmtime_kmp_module {
     int epoch_thread_started;
     int epoch_stop;
     unsigned timed_instances;
+    pthread_mutex_t cache_mutex;
+    int cache_mutex_initialized;
+    wkmp_cached_linked_module_t linked_cache[WKMP_LINKED_MODULE_CACHE_MAX];
+    size_t linked_cache_count;
+} wkmp_shared_engine_t;
+
+struct wasmtime_kmp_module {
+    atomic_uint refs;
+    atomic_int closing;
+    wkmp_shared_engine_t *shared_engine;
+    wasmtime_module_t *module;
+    char *cache_dir;
+    int has_imports;
+    int epoch_interruption_enabled;
 };
 
 typedef struct wasmtime_kmp_http_request {
@@ -74,12 +94,19 @@ struct wasmtime_kmp_instance {
     wasmtime_store_t *store;
     wasmtime_linker_t *linker;
     wasmtime_instance_t instance;
+    wasmtime_memory_t kotlin_memory;
+    int has_kotlin_memory;
+    uint32_t completed_calls;
     wasmtime_instance_t *linked_instances;
     size_t linked_instance_count;
     size_t linked_instance_capacity;
     wasmtime_kmp_module_t *module_owner;
     uint64_t max_execution_millis;
     int ticker_enabled;
+    atomic_int deadline_pause_lock;
+    int deadline_pause_depth;
+    uint64_t deadline_pause_started_ns;
+    uint64_t deadline_paused_total_ns;
     wasmtime_kmp_http_handler_t http_handler;
     wasmtime_kmp_host_imports_t host_imports;
     wasmtime_kmp_host_function_env_t **host_function_envs;
@@ -117,6 +144,9 @@ struct wasmtime_kmp_func_i32_2_future {
     wasmtime_kmp_func_i32_2_t *function;
     wasmtime_kmp_instance_t *instance;
     uint64_t deadline_ns;
+    uint64_t start_paused_total_ns;
+    uint64_t applied_paused_ns;
+    int epoch_unlimited;
     wasmtime_call_future_t *future;
     wasmtime_val_t args[2];
     wasmtime_val_t result;
@@ -128,6 +158,7 @@ struct wasmtime_kmp_func_i32_2_future {
 
 /* Runtime utilities and refcounting (wasmtime_kmp_runtime.c) */
 char *wkmp_copy_cstr(const char *data);
+void wkmp_run_gc(wasmtime_context_t *context);
 char *wkmp_error_message(wasmtime_error_t *error);
 char *wkmp_trap_message(wasm_trap_t *trap);
 void wkmp_set_error(char **error_out, char *message);
@@ -140,6 +171,7 @@ void wasmtime_kmp_instance_leave_borrowed(wasmtime_kmp_instance_t *instance);
 int wasmtime_kmp_function_try_retain(wasmtime_kmp_func_i32_2_t *function);
 void wasmtime_kmp_instance_release(wasmtime_kmp_instance_t *instance);
 void wasmtime_kmp_module_release(wasmtime_kmp_module_t *module);
+void wkmp_trim_heap(void);
 
 /* Host imports & Wasm value marshaling (wasmtime_kmp_host_imports.c) */
 int wkmp_function_type_matches(
@@ -170,8 +202,12 @@ void wkmp_sha256_hex(const uint8_t *data, size_t size, char out[65]);
 int wasmtime_kmp_module_try_retain(wasmtime_kmp_module_t *module);
 int wasmtime_kmp_module_enable_ticker(wasmtime_kmp_module_t *module);
 void wasmtime_kmp_module_disable_ticker(wasmtime_kmp_module_t *module);
+uint64_t wkmp_monotonic_now_ns(void);
 uint64_t wkmp_execution_deadline_ns(uint64_t millis);
 int wkmp_execution_deadline_expired(uint64_t deadline_ns);
+uint64_t wkmp_instance_paused_ns_now(wasmtime_kmp_instance_t *instance, int *is_paused_out);
+void wkmp_set_execution_deadline_unlimited(wasmtime_kmp_instance_t *instance);
+void wkmp_set_execution_deadline_millis(wasmtime_kmp_instance_t *instance, uint64_t millis);
 void wkmp_reset_execution_deadline(wasmtime_kmp_instance_t *instance);
 
 /* Disk module cache & LRU pruning (wasmtime_kmp_cache.c) */
@@ -180,6 +216,12 @@ void wkmp_set_platform_cache_root(const char *path);
 char *wkmp_default_module_cache_dir(void);
 int wkmp_paths_overlap(const char *left, const char *right);
 void wkmp_module_cache_prune(const char *cache_dir);
+int wkmp_module_cache_exists(
+    const char *cache_dir,
+    const uint8_t *wasm,
+    size_t wasm_len,
+    int epoch_interruption_enabled
+);
 wasmtime_error_t *wkmp_module_load_or_compile(
     wasm_engine_t *engine,
     const uint8_t *wasm,

@@ -597,18 +597,17 @@ abstract class BuildWasmtimeRuntimeTask @Inject constructor(
         val manifest = mutableListOf<String>()
         var fileIndex = 0
         ordered.forEach { entry ->
-            val safe = entry.uniqueName.replace(Regex("[^A-Za-z0-9._-]+"), "_")
-            val fileName = "%02d-%s.wasm".format(fileIndex++, safe)
+            val fileName = formatRuntimeModuleFileName(fileIndex++)
             checkNotNull(processed[entry.uniqueName]).copyTo(File(output, fileName), overwrite = true)
             manifest += "<${entry.uniqueName}>\t$fileName"
 
             if (entry.uniqueName == "kotlin") {
-                val bridgeName = "%02d-host-memory-bridge.wasm".format(fileIndex++)
-                val bridge = File(temporaryDir, bridgeName)
+                val bridgeName = formatRuntimeModuleFileName(fileIndex++)
+                val bridge = File(temporaryDir, "host-memory-bridge.wasm")
                 javaClass.getResourceAsStream("/wasmtime/host-memory-bridge.wasm")?.use { input ->
                     bridge.outputStream().use(input::copyTo)
                 } ?: throw GradleException("Missing host-memory-bridge.wasm Gradle plugin resource")
-                val strippedBridge = File(temporaryDir, "stripped-$bridgeName")
+                val strippedBridge = File(temporaryDir, "stripped-host-memory-bridge.wasm")
                 stripWasmMetadata(bridge, strippedBridge)
                 runTypePruner(pruner, strippedBridge, File(output, bridgeName))
                 manifest += "wasi_snapshot_preview1\t$bridgeName"
@@ -617,6 +616,9 @@ abstract class BuildWasmtimeRuntimeTask @Inject constructor(
         }
         File(output, "runtime.tsv").writeText(manifest.joinToString("\n", postfix = "\n"))
     }
+
+    private fun formatRuntimeModuleFileName(index: Int): String =
+        "${index.toString().padStart(2, '0')}.wasm"
 
     private fun topologicalOrder(
         entries: List<RuntimeKlib>,

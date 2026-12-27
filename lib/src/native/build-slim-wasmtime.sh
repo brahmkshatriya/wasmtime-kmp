@@ -575,6 +575,82 @@ patch_once(
             .context(GcHeapGrowthFailed)?
             .ok_or(GcHeapGrowthFailed)?;''',
 )
+
+# 8. crates/wasmtime/src/runtime/module.rs: drop redundant ModuleTypes once core
+#    module types are registered and canonicalized into the engine TypeRegistry.
+wt_module = root / "crates/wasmtime/src/runtime/module.rs"
+patch_once(
+    wt_module,
+    "        let code = try_new::<Arc<_>>(EngineCode::new(code_memory, signatures, types.into())?)?;\n",
+    "        drop(types);\n        let code = try_new::<Arc<_>>(EngineCode::new(code_memory, signatures, ModuleTypes::default().into())?)?;\n",
+)
+
+# 9. crates/wasmtime/src/runtime/type_registry.rs: use a sparse HashMap instead of a
+#    dense TrySecondaryMap indexed by global VMSharedTypeIndex for per-module trampolines.
+wt_types = root / "crates/wasmtime/src/runtime/type_registry.rs"
+patch_once(
+    wt_types,
+    "    trampolines: TrySecondaryMap<VMSharedTypeIndex, PackedOption<ModuleInternedTypeIndex>>,\n",
+    "    trampolines: HashMap<VMSharedTypeIndex, ModuleInternedTypeIndex>,\n",
+)
+patch_once(
+    wt_types,
+    '''        let mut trampolines = TrySecondaryMap::with_capacity(types.len())?;
+        for (module_ty, module_trampoline_ty) in module_types.trampoline_types() {
+            let shared_ty = types[module_ty];
+            let trampoline_shared_ty = registry.trampoline_type(shared_ty);
+            trampolines.insert(trampoline_shared_ty, Some(module_trampoline_ty).into())?;
+        }''',
+    '''        let mut trampolines = TryHashMap::new();
+        for (module_ty, module_trampoline_ty) in module_types.trampoline_types() {
+            let shared_ty = types[module_ty];
+            let trampoline_shared_ty = registry.trampoline_type(shared_ty);
+            trampolines.insert(trampoline_shared_ty, module_trampoline_ty)?;
+        }''',
+)
+patch_once(
+    wt_types,
+    '''        Ok(TypeCollection {
+            engine,
+            rec_groups,
+            types,
+            trampolines,
+            trace_info,
+            types_with_trace_info: types_with_trace_info.into(),
+        })''',
+    '''        Ok(TypeCollection {
+            engine,
+            rec_groups,
+            types,
+            trampolines: trampolines.into(),
+            trace_info,
+            types_with_trace_info: types_with_trace_info.into(),
+        })''',
+)
+patch_once(
+    wt_types,
+    "        let trampoline_ty = self.trampolines[ty].expand();\n",
+    "        let trampoline_ty = self.trampolines.get(&ty).copied();\n",
+)
+
+# 10. crates/environ/src/tunables.rs: omit debug symbol tables, address maps, and
+#     DWARF parsing by default in compact .cwasm artifacts.
+wt_tunables = root / "crates/environ/src/tunables.rs"
+patch_once(
+    wt_tunables,
+    "            parse_wasm_debuginfo: true,\n",
+    "            parse_wasm_debuginfo: false,\n",
+)
+patch_once(
+    wt_tunables,
+    "            generate_address_map: true,\n",
+    "            generate_address_map: false,\n",
+)
+patch_once(
+    wt_tunables,
+    "            debug_symbols: true,\n",
+    "            debug_symbols: false,\n",
+)
 PY
 }
 
