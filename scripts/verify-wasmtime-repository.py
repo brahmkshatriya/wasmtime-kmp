@@ -16,6 +16,8 @@ COORDINATES = {
     BASE_GROUP: {
         "lib",
         *(f"lib-{target}" for target in LIB_TARGETS),
+        "worker",
+        *(f"worker-{target}" for target in LIB_TARGETS),
         "guest-runtime",
         "guest-runtime-wasm-wasi",
         "wasmtime-kmp-gradle-plugin",
@@ -117,7 +119,11 @@ def main() -> None:
 
     expected = {(group, artifact) for group, artifacts in COORDINATES.items() for artifact in artifacts}
     if args.allow_missing_apple:
-        expected -= {(BASE_GROUP, f"lib-{target}") for target in ("macosarm64", "iosarm64", "iossimulatorarm64")}
+        expected -= {
+            (BASE_GROUP, f"{prefix}-{target}")
+            for prefix in ("lib", "worker")
+            for target in ("macosarm64", "iosarm64", "iossimulatorarm64")
+        }
 
     actual: set[tuple[str, str]] = set()
     base = repository / "dev" / "brahmkshatriya"
@@ -158,9 +164,15 @@ def main() -> None:
         required = {f"{stem}.pom"}
         if not is_marker:
             required |= {f"{stem}-sources.jar", f"{stem}-javadoc.jar"}
-        if artifact == "lib-android":
+        if artifact in {"lib-android", "worker-android"}:
             required.add(f"{stem}.aar")
-        elif artifact in {"lib-wasm-js", "lib-linuxx64", "lib-linuxarm64", "lib-mingwx64", "lib-macosarm64", "lib-iosarm64", "lib-iossimulatorarm64", "guest-runtime-wasm-wasi"}:
+        elif artifact in {
+            "lib-wasm-js", "lib-linuxx64", "lib-linuxarm64", "lib-mingwx64",
+            "lib-macosarm64", "lib-iosarm64", "lib-iossimulatorarm64",
+            "worker-wasm-js", "worker-linuxx64", "worker-linuxarm64", "worker-mingwx64",
+            "worker-macosarm64", "worker-iosarm64", "worker-iossimulatorarm64",
+            "guest-runtime-wasm-wasi",
+        }:
             required.add(f"{stem}.klib")
         elif not is_marker:
             required.add(f"{stem}.jar")
@@ -196,6 +208,16 @@ def main() -> None:
     missing_targets = expected_lib_targets - root_targets
     if missing_targets:
         fail(f"lib root metadata is missing available-at targets: {sorted(missing_targets)}")
+
+    worker_root = modules[(BASE_GROUP, "worker")]
+    expected_worker_targets = {
+        (BASE_GROUP, f"worker-{target}", version)
+        for target in LIB_TARGETS
+    }
+    worker_targets = available_at_modules(worker_root)
+    missing_worker_targets = expected_worker_targets - worker_targets
+    if missing_worker_targets:
+        fail(f"worker root metadata is missing available-at targets: {sorted(missing_worker_targets)}")
 
     guest_root = modules[(BASE_GROUP, "guest-runtime")]
     if (BASE_GROUP, "guest-runtime-wasm-wasi", version) not in available_at_modules(guest_root):

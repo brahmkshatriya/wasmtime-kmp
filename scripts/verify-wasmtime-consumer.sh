@@ -42,19 +42,25 @@ kotlin {
     }
     sourceSets.commonMain.dependencies {
         implementation("dev.brahmkshatriya.wasmtime:lib:$version")
+        implementation("dev.brahmkshatriya.wasmtime:worker:$version")
     }
 }
 EOF
 mkdir -p "$work/src/linuxX64Main/kotlin"
 cat > "$work/src/linuxX64Main/kotlin/Main.kt" <<'EOF'
 import dev.brahmkshatriya.wasmtime.WasmtimeLimits
+import dev.brahmkshatriya.wasmtime.worker.WasmtimeProcessWorkerPool
 
 fun main() {
     check(WasmtimeLimits().maxMemoryBytes > 0)
+    WasmtimeProcessWorkerPool().use { pool ->
+        check(pool.isProcessIsolationSupported)
+    }
 }
 EOF
 
-"$root/gradlew" -p "$work" --no-daemon --stacktrace linkReleaseExecutableLinuxX64
+"$root/gradlew" -p "$work" --no-daemon --stacktrace linkDebugExecutableLinuxX64
+"$work/build/bin/linuxX64/debugExecutable/wasmtime-host-consumer.kexe"
 
 echo 'plugins { id("dev.brahmkshatriya.wasmtime.extension") version "'"$version"'" }' > "$work/build.gradle.kts"
 "$root/gradlew" -p "$work" --no-daemon --stacktrace dependencies --configuration wasmWasiMainCompileOnly > "$work/plugin-dependencies.txt"

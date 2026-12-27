@@ -23,6 +23,7 @@ plugins {
 rootProject.name = "wasmtime-kmp"
 
 include(":lib")
+include(":lib:worker")
 include(":lib:guest-runtime")
 include(":demo:shared")
 include(":demo:plugin1")

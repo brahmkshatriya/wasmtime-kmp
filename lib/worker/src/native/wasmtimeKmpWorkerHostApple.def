@@ -1,0 +1,1 @@
+# macOS links libSystem by default; no extra linker flags required.

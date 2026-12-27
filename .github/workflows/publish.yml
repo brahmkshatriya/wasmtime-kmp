@@ -112,6 +112,11 @@ jobs:
           distribution: temurin
           java-version: 21
       - uses: gradle/actions/setup-gradle@v6
+      - uses: actions/cache@v4
+        with:
+          path: ~/.konan
+          key: konan-Linux-X64-${{ hashFiles('gradle/libs.versions.toml') }}
+          restore-keys: konan-Linux-X64-
       - name: Publish architecture-neutral artifacts
         shell: bash
         env:
@@ -128,6 +133,9 @@ jobs:
           test -s "$repository/dev/brahmkshatriya/wasmtime/lib/$RELEASE_VERSION/lib-$RELEASE_VERSION.module"
           test -s "$repository/dev/brahmkshatriya/wasmtime/lib-jvm/$RELEASE_VERSION/lib-jvm-$RELEASE_VERSION.jar"
           test -s "$repository/dev/brahmkshatriya/wasmtime/lib-wasm-js/$RELEASE_VERSION/lib-wasm-js-$RELEASE_VERSION.klib"
+          test -s "$repository/dev/brahmkshatriya/wasmtime/worker/$RELEASE_VERSION/worker-$RELEASE_VERSION.module"
+          test -s "$repository/dev/brahmkshatriya/wasmtime/worker-jvm/$RELEASE_VERSION/worker-jvm-$RELEASE_VERSION.jar"
+          test -s "$repository/dev/brahmkshatriya/wasmtime/worker-wasm-js/$RELEASE_VERSION/worker-wasm-js-$RELEASE_VERSION.klib"
           test -s "$repository/dev/brahmkshatriya/wasmtime/guest-runtime-wasm-wasi/$RELEASE_VERSION/guest-runtime-wasm-wasi-$RELEASE_VERSION.klib"
           test -s "$repository/dev/brahmkshatriya/wasmtime/wasmtime-kmp-gradle-plugin/$RELEASE_VERSION/wasmtime-kmp-gradle-plugin-$RELEASE_VERSION.jar"
       - uses: actions/upload-artifact@v4
@@ -137,84 +145,11 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  android_arm64:
-    name: Build Android ARM64 native payload
-    needs: prepare
-    runs-on: ubuntu-24.04
-    timeout-minutes: 120
-    steps:
-      - uses: actions/checkout@v7.0.1
-      - uses: android-actions/setup-android@v4
-      - name: Install Android NDK r29
-        shell: bash
-        run: sdkmanager "ndk;29.0.14206865"
-      - uses: actions/cache@v4
-        with:
-          path: |
-            lib/src/native/.deps/cargo
-            lib/src/native/.deps/rustup
-            lib/src/native/.deps/slim/aarch64-android
-            lib/src/native/.deps/slim-target/aarch64-android
-          key: wasmtime-android-arm64-${{ env.WASMTIME_VERSION }}-rust-${{ env.WASMTIME_RUST_VERSION }}-${{ hashFiles('lib/src/native/build-slim-wasmtime.sh') }}
-      - name: Build Android ARM64 payload
-        shell: bash
-        env:
-          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/29.0.14206865
-        run: |
-          set -euo pipefail
-          bash lib/src/native/build-slim-wasmtime.sh android-arm64
-          bash lib/src/native/build.sh android-arm64
-          test -s lib/build/generated/jniLibs/arm64-v8a/libwasmtime_kmp.so
-      - uses: actions/upload-artifact@v4
-        with:
-          name: wasmtime-kmp-android-arm64-${{ needs.prepare.outputs.version }}
-          path: lib/build/generated/jniLibs/arm64-v8a
-          if-no-files-found: error
-          retention-days: 7
-
-  android_x64:
-    name: Build Android x86_64 native payload
-    needs: prepare
-    runs-on: ubuntu-24.04
-    timeout-minutes: 120
-    steps:
-      - uses: actions/checkout@v7.0.1
-      - uses: android-actions/setup-android@v4
-      - name: Install Android NDK r29
-        shell: bash
-        run: sdkmanager "ndk;29.0.14206865"
-      - uses: actions/cache@v4
-        with:
-          path: |
-            lib/src/native/.deps/cargo
-            lib/src/native/.deps/rustup
-            lib/src/native/.deps/slim/x86_64-android
-            lib/src/native/.deps/slim-target/x86_64-android
-          key: wasmtime-android-x64-${{ env.WASMTIME_VERSION }}-rust-${{ env.WASMTIME_RUST_VERSION }}-${{ hashFiles('lib/src/native/build-slim-wasmtime.sh') }}
-      - name: Build Android x86_64 payload
-        shell: bash
-        env:
-          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/29.0.14206865
-        run: |
-          set -euo pipefail
-          bash lib/src/native/build-slim-wasmtime.sh android-x86_64
-          bash lib/src/native/build.sh android-x86_64
-          test -s lib/build/generated/jniLibs/x86_64/libwasmtime_kmp.so
-      - uses: actions/upload-artifact@v4
-        with:
-          name: wasmtime-kmp-android-x64-${{ needs.prepare.outputs.version }}
-          path: lib/build/generated/jniLibs/x86_64
-          if-no-files-found: error
-          retention-days: 7
-
   android:
-    name: Package Android x86_64 + ARM64 AAR
-    needs:
-      - prepare
-      - android_arm64
-      - android_x64
+    name: Build and package Android ARM64 + x86_64 AARs
+    needs: prepare
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: actions/setup-java@v6.0.1
@@ -223,31 +158,51 @@ jobs:
           java-version: 21
       - uses: gradle/actions/setup-gradle@v6
       - uses: android-actions/setup-android@v4
-      - uses: actions/download-artifact@v4
+      - name: Install Android NDK r29
+        shell: bash
+        run: sdkmanager "ndk;29.0.14206865"
+      - uses: actions/cache@v4
         with:
-          name: wasmtime-kmp-android-arm64-${{ needs.prepare.outputs.version }}
-          path: lib/.ci-prebuilt/android-jni/arm64-v8a
-      - uses: actions/download-artifact@v4
+          path: |
+            lib/src/native/.deps/slim/aarch64-android
+            lib/src/native/.deps/wasmtime-v${{ env.WASMTIME_VERSION }}-aarch64-android-c-api/include
+          key: wasmtime-slim-v2-android-arm64-${{ env.WASMTIME_VERSION }}-rust-${{ env.WASMTIME_RUST_VERSION }}-${{ hashFiles('lib/src/native/build-slim-wasmtime.sh') }}
+          restore-keys: |
+            wasmtime-android-arm64-${{ env.WASMTIME_VERSION }}-rust-${{ env.WASMTIME_RUST_VERSION }}-${{ hashFiles('lib/src/native/build-slim-wasmtime.sh') }}
+      - uses: actions/cache@v4
         with:
-          name: wasmtime-kmp-android-x64-${{ needs.prepare.outputs.version }}
-          path: lib/.ci-prebuilt/android-jni/x86_64
-      - name: Publish Android AAR from prebuilt ABI payloads
+          path: |
+            lib/src/native/.deps/slim/x86_64-android
+            lib/src/native/.deps/wasmtime-v${{ env.WASMTIME_VERSION }}-x86_64-android-c-api/include
+          key: wasmtime-slim-v2-android-x64-${{ env.WASMTIME_VERSION }}-rust-${{ env.WASMTIME_RUST_VERSION }}-${{ hashFiles('lib/src/native/build-slim-wasmtime.sh') }}
+          restore-keys: |
+            wasmtime-android-x64-${{ env.WASMTIME_VERSION }}-rust-${{ env.WASMTIME_RUST_VERSION }}-${{ hashFiles('lib/src/native/build-slim-wasmtime.sh') }}
+      - name: Build Android JNI payloads and publish AARs
         shell: bash
         env:
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/29.0.14206865
         run: |
           set -euo pipefail
-          test -s lib/.ci-prebuilt/android-jni/arm64-v8a/libwasmtime_kmp.so
-          test -s lib/.ci-prebuilt/android-jni/x86_64/libwasmtime_kmp.so
+          bash lib/src/native/build-slim-wasmtime.sh android-arm64
+          bash lib/src/native/build-slim-wasmtime.sh android-x86_64
+          bash lib/src/native/build.sh android-arm64 &
+          p1=$!
+          bash lib/src/native/build.sh android-x86_64 &
+          p2=$!
+          wait "$p1"
+          wait "$p2"
+          test -s lib/build/generated/jniLibs/arm64-v8a/libwasmtime_kmp.so
+          test -s lib/build/generated/jniLibs/x86_64/libwasmtime_kmp.so
           repository="$GITHUB_WORKSPACE/release/android-repository"
           rm -rf "$repository"
           export WASMTIME_MAVEN_REPOSITORY="$repository"
           ./gradlew --no-daemon --stacktrace --no-configuration-cache \
             "-PVERSION=$RELEASE_VERSION" \
-            -PwasmtimeAndroidPrebuilt=true \
             publishWasmtimeAndroidToMavenRepository
           aar="$repository/dev/brahmkshatriya/wasmtime/lib-android/$RELEASE_VERSION/lib-android-$RELEASE_VERSION.aar"
           test -s "$aar"
+          test -s "$repository/dev/brahmkshatriya/wasmtime/worker-android/$RELEASE_VERSION/worker-android-$RELEASE_VERSION.aar"
           python3 - "$aar" <<'PY'
           import sys, zipfile
           with zipfile.ZipFile(sys.argv[1]) as z:
@@ -277,13 +232,18 @@ jobs:
       - uses: gradle/actions/setup-gradle@v6
       - uses: actions/cache@v4
         with:
+          path: ~/.konan
+          key: konan-Linux-X64-${{ hashFiles('gradle/libs.versions.toml') }}
+          restore-keys: konan-Linux-X64-
+      - uses: actions/cache@v4
+        with:
           path: |
-            lib/src/native/.deps/cargo
-            lib/src/native/.deps/rustup
             lib/src/native/.deps/slim/x86_64-linux
-            lib/src/native/.deps/slim-target/x86_64-linux
-          key: wasmtime-linux-x64-${{ env.WASMTIME_VERSION }}-rust-${{ env.WASMTIME_RUST_VERSION }}-${{ hashFiles('lib/src/native/build-slim-wasmtime.sh') }}
-      - name: Publish Linux x64 artifact and JVM classifier
+            lib/src/native/.deps/wasmtime-v${{ env.WASMTIME_VERSION }}-x86_64-linux-c-api/include
+          key: wasmtime-slim-v2-linux-x64-${{ env.WASMTIME_VERSION }}-rust-${{ env.WASMTIME_RUST_VERSION }}-${{ hashFiles('lib/src/native/build-slim-wasmtime.sh') }}
+          restore-keys: |
+            wasmtime-linux-x64-${{ env.WASMTIME_VERSION }}-rust-${{ env.WASMTIME_RUST_VERSION }}-${{ hashFiles('lib/src/native/build-slim-wasmtime.sh') }}
+      - name: Test and publish Linux x64 artifacts and JVM classifier
         shell: bash
         env:
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
@@ -294,8 +254,10 @@ jobs:
           export WASMTIME_MAVEN_REPOSITORY="$repository"
           ./gradlew --no-daemon --stacktrace --no-configuration-cache \
             "-PVERSION=$RELEASE_VERSION" \
+            :lib:worker:linuxX64Test \
             publishWasmtimeLinuxX64ToMavenRepository
           test -s "$repository/dev/brahmkshatriya/wasmtime/lib-linuxx64/$RELEASE_VERSION/lib-linuxx64-$RELEASE_VERSION.klib"
+          test -s "$repository/dev/brahmkshatriya/wasmtime/worker-linuxx64/$RELEASE_VERSION/worker-linuxx64-$RELEASE_VERSION.klib"
           classifier="$repository/dev/brahmkshatriya/wasmtime/lib-jvm/$RELEASE_VERSION/lib-jvm-$RELEASE_VERSION-linux-x64.jar"
           test -s "$classifier"
           unzip -l "$classifier" | grep -F 'native/linux-x64/libwasmtime_kmp.so'
@@ -316,28 +278,35 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: |
-            lib/src/native/.deps/cargo
-            lib/src/native/.deps/rustup
             lib/src/native/.deps/slim/aarch64-linux
-            lib/src/native/.deps/slim-target/aarch64-linux
-          key: wasmtime-linux-arm64-native-${{ env.WASMTIME_VERSION }}-rust-${{ env.WASMTIME_RUST_VERSION }}-${{ hashFiles('lib/src/native/build-slim-wasmtime.sh') }}
-      - name: Build native ARM64 Wasmtime, Kotlin/Native bridge archives and JVM runtime
+            lib/src/native/.deps/wasmtime-v${{ env.WASMTIME_VERSION }}-aarch64-linux-c-api/include
+          key: wasmtime-slim-v2-linux-arm64-native-${{ env.WASMTIME_VERSION }}-rust-${{ env.WASMTIME_RUST_VERSION }}-${{ hashFiles('lib/src/native/build-slim-wasmtime.sh') }}
+          restore-keys: |
+            wasmtime-linux-arm64-native-${{ env.WASMTIME_VERSION }}-rust-${{ env.WASMTIME_RUST_VERSION }}-${{ hashFiles('lib/src/native/build-slim-wasmtime.sh') }}
+      - name: Build native ARM64 Wasmtime, bridge archives, worker host, and JVM runtime
         shell: bash
         run: |
           set -euo pipefail
           test "$(uname -m)" = "aarch64"
           bash lib/src/native/build-slim-wasmtime.sh linux-arm64
           bash lib/src/native/build.sh linux-arm64
-          bash lib/src/native/build.sh jvm-linux-arm64
+          bash lib/src/native/build.sh jvm-linux-arm64 &
+          p1=$!
+          bash lib/src/native/build.sh worker-linux-arm64 &
+          p2=$!
+          wait "$p1"
+          wait "$p2"
           test -s lib/build/native/linuxArm64/libwasmtime_kmp_bridge.a
           test -s lib/build/native/linuxArm64/libwasmtime.a
           test -s lib/build/native/jvmLinuxArm64/libwasmtime_kmp.so
+          test -s lib/worker/build/native/linuxArm64/libwasmtime_kmp_worker_host.a
       - uses: actions/upload-artifact@v4
         with:
           name: wasmtime-kmp-linux-arm64-native-${{ needs.prepare.outputs.version }}
           path: |
             lib/build/native/linuxArm64
             lib/build/native/jvmLinuxArm64
+            lib/worker/build/native/linuxArm64/libwasmtime_kmp_worker_host.a
           if-no-files-found: error
           retention-days: 7
 
@@ -346,9 +315,8 @@ jobs:
     needs:
       - prepare
       - linux_arm64_native
-    # Kotlin/Native 2.4.x cannot execute on Linux ARM64 hosts. The C/Wasmtime
-    # payload above is built natively on ARM64; only the Kotlin/Native KLIB
-    # compilation/publishing step runs on the supported Linux x64 compiler host.
+    # Kotlin/Native cannot execute on Linux ARM64 hosts. Native payloads above
+    # are built natively on ARM64; only Kotlin/Native KLIB publishing runs on x64.
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -358,11 +326,16 @@ jobs:
           distribution: temurin
           java-version: 21
       - uses: gradle/actions/setup-gradle@v6
+      - uses: actions/cache@v4
+        with:
+          path: ~/.konan
+          key: konan-Linux-X64-${{ hashFiles('gradle/libs.versions.toml') }}
+          restore-keys: konan-Linux-X64-
       - uses: actions/download-artifact@v4
         with:
           name: wasmtime-kmp-linux-arm64-native-${{ needs.prepare.outputs.version }}
-          path: lib/build/native
-      - name: Publish Linux ARM64 KLIB and package the native JVM ARM64 classifier
+          path: lib
+      - name: Publish Linux ARM64 KLIBs and JVM ARM64 classifier
         shell: bash
         env:
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
@@ -371,6 +344,7 @@ jobs:
           test -s lib/build/native/linuxArm64/libwasmtime_kmp_bridge.a
           test -s lib/build/native/linuxArm64/libwasmtime.a
           test -s lib/build/native/jvmLinuxArm64/libwasmtime_kmp.so
+          test -s lib/worker/build/native/linuxArm64/libwasmtime_kmp_worker_host.a
           repository="$GITHUB_WORKSPACE/release/linux-arm64-repository"
           rm -rf "$repository"
           export WASMTIME_MAVEN_REPOSITORY="$repository"
@@ -379,6 +353,7 @@ jobs:
             -PwasmtimeLinuxArm64Prebuilt=true \
             publishWasmtimeLinuxArm64ToMavenRepository
           test -s "$repository/dev/brahmkshatriya/wasmtime/lib-linuxarm64/$RELEASE_VERSION/lib-linuxarm64-$RELEASE_VERSION.klib"
+          test -s "$repository/dev/brahmkshatriya/wasmtime/worker-linuxarm64/$RELEASE_VERSION/worker-linuxarm64-$RELEASE_VERSION.klib"
           classifier="$repository/dev/brahmkshatriya/wasmtime/lib-jvm/$RELEASE_VERSION/lib-jvm-$RELEASE_VERSION-linux-arm64.jar"
           test -s "$classifier"
           unzip -l "$classifier" | grep -F 'native/linux-arm64/libwasmtime_kmp.so'
@@ -403,13 +378,18 @@ jobs:
       - uses: gradle/actions/setup-gradle@v6
       - uses: actions/cache@v4
         with:
+          path: ~/.konan
+          key: konan-Windows-X64-${{ hashFiles('gradle/libs.versions.toml') }}
+          restore-keys: konan-Windows-X64-
+      - uses: actions/cache@v4
+        with:
           path: |
-            lib/src/native/.deps/cargo
-            lib/src/native/.deps/rustup
             lib/src/native/.deps/slim/x86_64-windows-gnu
-            lib/src/native/.deps/slim-target/x86_64-windows-gnu
-          key: wasmtime-windows-x64-${{ env.WASMTIME_VERSION }}-rust-${{ env.WASMTIME_RUST_VERSION }}-${{ hashFiles('lib/src/native/build-slim-wasmtime.sh') }}
-      - name: Publish Windows x64 artifact natively
+            lib/src/native/.deps/wasmtime-v${{ env.WASMTIME_VERSION }}-x86_64-linux-c-api/include
+          key: wasmtime-slim-v2-windows-x64-${{ env.WASMTIME_VERSION }}-rust-${{ env.WASMTIME_RUST_VERSION }}-${{ hashFiles('lib/src/native/build-slim-wasmtime.sh') }}
+          restore-keys: |
+            wasmtime-windows-x64-${{ env.WASMTIME_VERSION }}-rust-${{ env.WASMTIME_RUST_VERSION }}-${{ hashFiles('lib/src/native/build-slim-wasmtime.sh') }}
+      - name: Test and publish Windows x64 artifacts natively
         shell: bash
         env:
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
@@ -418,14 +398,16 @@ jobs:
         run: |
           set -euo pipefail
           case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) ;; *) echo "not running on Windows" >&2; exit 1;; esac
-          ./gradlew --no-daemon --stacktrace --no-configuration-cache :lib:downloadKotlinNativeDistribution
           konan_dir="${KONAN_DATA_DIR:-$HOME/.konan}"
           if command -v cygpath >/dev/null 2>&1; then
             konan_dir="$(cygpath -u "$konan_dir")"
           fi
-          konanc="$(find "$konan_dir" -maxdepth 3 -path '*/kotlin-native-prebuilt-windows-*/bin/konanc.bat' -print -quit)"
-          test -n "$konanc"
-          MSYS_NO_PATHCONV=1 cmd.exe /c "$(cygpath -w "$konanc")" -target mingw_x64 -Xcheck-dependencies
+          if ! compgen -G "$konan_dir/dependencies/msys2-mingw-w64-x86_64-*" >/dev/null; then
+            ./gradlew --no-daemon --stacktrace --no-configuration-cache :lib:downloadKotlinNativeDistribution
+            konanc="$(find "$konan_dir" -maxdepth 3 -path '*/kotlin-native-prebuilt-windows-*/bin/konanc.bat' -print -quit)"
+            test -n "$konanc"
+            MSYS_NO_PATHCONV=1 cmd.exe /c "$(cygpath -w "$konanc")" -target mingw_x64 -Xcheck-dependencies
+          fi
           repository_posix="$PWD/release/windows-x64-repository"
           repository_windows="$(cygpath -w "$repository_posix")"
           rm -rf "$repository_posix"
@@ -433,8 +415,10 @@ jobs:
           ./gradlew --no-daemon --stacktrace --no-configuration-cache \
             "-PVERSION=$RELEASE_VERSION" \
             :lib:mingwX64Test \
+            :lib:worker:mingwX64Test \
             publishWasmtimeWindowsX64ToMavenRepository
           test -s "$repository_posix/dev/brahmkshatriya/wasmtime/lib-mingwx64/$RELEASE_VERSION/lib-mingwx64-$RELEASE_VERSION.klib"
+          test -s "$repository_posix/dev/brahmkshatriya/wasmtime/worker-mingwx64/$RELEASE_VERSION/worker-mingwx64-$RELEASE_VERSION.klib"
       - uses: actions/upload-artifact@v4
         with:
           name: wasmtime-kmp-repo-windows-x64-${{ needs.prepare.outputs.version }}
@@ -442,8 +426,8 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  macos_arm64:
-    name: Build macOS ARM64 repository
+  apple:
+    name: Build macOS ARM64, iOS ARM64, and iOS Simulator ARM64 repositories
     needs: prepare
     runs-on: macos-15
     timeout-minutes: 120
@@ -456,112 +440,52 @@ jobs:
       - uses: gradle/actions/setup-gradle@v6
       - uses: actions/cache@v4
         with:
+          path: ~/.konan
+          key: konan-macOS-ARM64-${{ hashFiles('gradle/libs.versions.toml') }}
+          restore-keys: konan-macOS-ARM64-
+      - uses: actions/cache@v4
+        with:
           path: |
-            lib/src/native/.deps/cargo
-            lib/src/native/.deps/rustup
             lib/src/native/.deps/slim/aarch64-macos
-            lib/src/native/.deps/slim-target/aarch64-macos
-          key: wasmtime-macos-arm64-${{ env.WASMTIME_VERSION }}-rust-${{ env.WASMTIME_RUST_VERSION }}-${{ hashFiles('lib/src/native/build-slim-wasmtime.sh') }}
-      - name: Publish macOS ARM64 artifact
-        shell: bash
-        env:
-          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
-        run: |
-          set -euo pipefail
-          test "$(uname -m)" = "arm64"
-          repository="$GITHUB_WORKSPACE/release/macos-arm64-repository"
-          rm -rf "$repository"
-          export WASMTIME_MAVEN_REPOSITORY="$repository"
-          ./gradlew --no-daemon --stacktrace --no-configuration-cache \
-            "-PVERSION=$RELEASE_VERSION" \
-            publishWasmtimeMacosArm64ToMavenRepository
-          test -s "$repository/dev/brahmkshatriya/wasmtime/lib-macosarm64/$RELEASE_VERSION/lib-macosarm64-$RELEASE_VERSION.klib"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: wasmtime-kmp-repo-macos-arm64-${{ needs.prepare.outputs.version }}
-          path: release/macos-arm64-repository
-          if-no-files-found: error
-          retention-days: 7
-
-  ios_arm64:
-    name: Build iOS ARM64 repository
-    needs: prepare
-    runs-on: macos-15
-    timeout-minutes: 120
-    steps:
-      - uses: actions/checkout@v7.0.1
-      - uses: actions/setup-java@v6.0.1
-        with:
-          distribution: temurin
-          java-version: 21
-      - uses: gradle/actions/setup-gradle@v6
+            lib/src/native/.deps/wasmtime-v${{ env.WASMTIME_VERSION }}-aarch64-macos-c-api/include
+          key: wasmtime-slim-v2-macos-arm64-${{ env.WASMTIME_VERSION }}-rust-${{ env.WASMTIME_RUST_VERSION }}-${{ hashFiles('lib/src/native/build-slim-wasmtime.sh') }}
+          restore-keys: |
+            wasmtime-macos-arm64-${{ env.WASMTIME_VERSION }}-rust-${{ env.WASMTIME_RUST_VERSION }}-${{ hashFiles('lib/src/native/build-slim-wasmtime.sh') }}
       - uses: actions/cache@v4
         with:
-          path: |
-            lib/src/native/.deps/cargo
-            lib/src/native/.deps/rustup
-            lib/src/native/.deps/slim/aarch64-ios
-            lib/src/native/.deps/slim-target/aarch64-ios
-          key: wasmtime-ios-arm64-${{ env.WASMTIME_VERSION }}-rust-${{ env.WASMTIME_RUST_VERSION }}-${{ hashFiles('lib/src/native/build-slim-wasmtime.sh') }}
-      - name: Publish iOS ARM64 artifact
-        shell: bash
-        env:
-          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
-        run: |
-          set -euo pipefail
-          test "$(uname -m)" = "arm64"
-          repository="$GITHUB_WORKSPACE/release/ios-arm64-repository"
-          rm -rf "$repository"
-          export WASMTIME_MAVEN_REPOSITORY="$repository"
-          ./gradlew --no-daemon --stacktrace --no-configuration-cache \
-            "-PVERSION=$RELEASE_VERSION" \
-            publishWasmtimeIosArm64ToMavenRepository
-          test -s "$repository/dev/brahmkshatriya/wasmtime/lib-iosarm64/$RELEASE_VERSION/lib-iosarm64-$RELEASE_VERSION.klib"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: wasmtime-kmp-repo-ios-arm64-${{ needs.prepare.outputs.version }}
-          path: release/ios-arm64-repository
-          if-no-files-found: error
-          retention-days: 7
-
-  ios_simulator_arm64:
-    name: Build iOS Simulator ARM64 repository
-    needs: prepare
-    runs-on: macos-15
-    timeout-minutes: 120
-    steps:
-      - uses: actions/checkout@v7.0.1
-      - uses: actions/setup-java@v6.0.1
-        with:
-          distribution: temurin
-          java-version: 21
-      - uses: gradle/actions/setup-gradle@v6
+          path: lib/src/native/.deps/slim/aarch64-ios
+          key: wasmtime-slim-v2-ios-arm64-${{ env.WASMTIME_VERSION }}-rust-${{ env.WASMTIME_RUST_VERSION }}-${{ hashFiles('lib/src/native/build-slim-wasmtime.sh') }}
+          restore-keys: |
+            wasmtime-ios-arm64-${{ env.WASMTIME_VERSION }}-rust-${{ env.WASMTIME_RUST_VERSION }}-${{ hashFiles('lib/src/native/build-slim-wasmtime.sh') }}
       - uses: actions/cache@v4
         with:
-          path: |
-            lib/src/native/.deps/cargo
-            lib/src/native/.deps/rustup
-            lib/src/native/.deps/slim/aarch64-ios-sim
-            lib/src/native/.deps/slim-target/aarch64-ios-sim
-          key: wasmtime-ios-simulator-arm64-${{ env.WASMTIME_VERSION }}-rust-${{ env.WASMTIME_RUST_VERSION }}-${{ hashFiles('lib/src/native/build-slim-wasmtime.sh') }}
-      - name: Publish iOS Simulator ARM64 artifact
+          path: lib/src/native/.deps/slim/aarch64-ios-sim
+          key: wasmtime-slim-v2-ios-simulator-arm64-${{ env.WASMTIME_VERSION }}-rust-${{ env.WASMTIME_RUST_VERSION }}-${{ hashFiles('lib/src/native/build-slim-wasmtime.sh') }}
+          restore-keys: |
+            wasmtime-ios-simulator-arm64-${{ env.WASMTIME_VERSION }}-rust-${{ env.WASMTIME_RUST_VERSION }}-${{ hashFiles('lib/src/native/build-slim-wasmtime.sh') }}
+      - name: Test macOS worker and publish all Apple artifacts
         shell: bash
         env:
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           set -euo pipefail
           test "$(uname -m)" = "arm64"
-          repository="$GITHUB_WORKSPACE/release/ios-simulator-arm64-repository"
+          repository="$GITHUB_WORKSPACE/release/apple-repository"
           rm -rf "$repository"
           export WASMTIME_MAVEN_REPOSITORY="$repository"
           ./gradlew --no-daemon --stacktrace --no-configuration-cache \
             "-PVERSION=$RELEASE_VERSION" \
+            :lib:worker:macosArm64Test \
+            publishWasmtimeMacosArm64ToMavenRepository \
+            publishWasmtimeIosArm64ToMavenRepository \
             publishWasmtimeIosSimulatorArm64ToMavenRepository
-          test -s "$repository/dev/brahmkshatriya/wasmtime/lib-iossimulatorarm64/$RELEASE_VERSION/lib-iossimulatorarm64-$RELEASE_VERSION.klib"
+          for coord in lib-macosarm64 lib-iosarm64 lib-iossimulatorarm64 worker-macosarm64 worker-iosarm64 worker-iossimulatorarm64; do
+            test -s "$repository/dev/brahmkshatriya/wasmtime/$coord/$RELEASE_VERSION/$coord-$RELEASE_VERSION.klib"
+          done
       - uses: actions/upload-artifact@v4
         with:
-          name: wasmtime-kmp-repo-ios-simulator-arm64-${{ needs.prepare.outputs.version }}
-          path: release/ios-simulator-arm64-repository
+          name: wasmtime-kmp-repo-apple-${{ needs.prepare.outputs.version }}
+          path: release/apple-repository
           if-no-files-found: error
           retention-days: 7
 
@@ -574,9 +498,7 @@ jobs:
       - linux_x64
       - linux_arm64
       - windows_x64
-      - macos_arm64
-      - ios_arm64
-      - ios_simulator_arm64
+      - apple
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -585,6 +507,12 @@ jobs:
         with:
           distribution: temurin
           java-version: 21
+      - uses: gradle/actions/setup-gradle@v6
+      - uses: actions/cache@v4
+        with:
+          path: ~/.konan
+          key: konan-Linux-X64-${{ hashFiles('gradle/libs.versions.toml') }}
+          restore-keys: konan-Linux-X64-
       - uses: actions/download-artifact@v4
         with:
           pattern: wasmtime-kmp-repo-*-${{ needs.prepare.outputs.version }}
@@ -596,7 +524,7 @@ jobs:
         run: |
           set -euo pipefail
           mapfile -t shards < <(find release/shards -mindepth 1 -maxdepth 1 -type d -print | sort)
-          test "${#shards[@]}" -eq 8
+          test "${#shards[@]}" -eq 6
           python3 scripts/merge-wasmtime-repositories.py \
             release/maven-repository "${shards[@]}"
           python3 scripts/verify-wasmtime-repository.py \

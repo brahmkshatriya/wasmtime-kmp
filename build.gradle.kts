@@ -31,7 +31,7 @@ subprojects {
             if (wasmtimeMavenRepository.isPresent) {
                 repositories.maven {
                     name = "Wasmtime"
-                    url = uri(wasmtimeMavenRepository.get())
+                    url = file(wasmtimeMavenRepository.get()).toURI()
                 }
             }
 
@@ -75,6 +75,9 @@ tasks.register("publishWasmtimeCommonToMavenRepository") {
         ":lib:publishKotlinMultiplatformPublicationToWasmtimeRepository",
         ":lib:publishJvmPublicationToWasmtimeRepository",
         ":lib:publishWasmJsPublicationToWasmtimeRepository",
+        ":lib:worker:publishKotlinMultiplatformPublicationToWasmtimeRepository",
+        ":lib:worker:publishJvmPublicationToWasmtimeRepository",
+        ":lib:worker:publishWasmJsPublicationToWasmtimeRepository",
         ":lib:guest-runtime:publishKotlinMultiplatformPublicationToWasmtimeRepository",
         ":lib:guest-runtime:publishWasmWasiPublicationToWasmtimeRepository",
     )
@@ -83,8 +86,11 @@ tasks.register("publishWasmtimeCommonToMavenRepository") {
 
 tasks.register("publishWasmtimeAndroidToMavenRepository") {
     group = "publishing"
-    description = "Publish the Android AAR with both supported Android ABIs."
-    dependsOn(":lib:publishAndroidPublicationToWasmtimeRepository")
+    description = "Publish the Android AARs with both supported Android ABIs."
+    dependsOn(
+        ":lib:publishAndroidPublicationToWasmtimeRepository",
+        ":lib:worker:publishAndroidPublicationToWasmtimeRepository",
+    )
 }
 
 tasks.register("publishWasmtimeLinuxX64ToMavenRepository") {
@@ -92,6 +98,7 @@ tasks.register("publishWasmtimeLinuxX64ToMavenRepository") {
     description = "Publish Linux x64 and its JVM Linux x64 runtime classifier."
     dependsOn(
         ":lib:publishLinuxX64PublicationToWasmtimeRepository",
+        ":lib:worker:publishLinuxX64PublicationToWasmtimeRepository",
         ":lib:copyJvmLinuxX64ClassifierToWasmtimeRepository",
     )
 }
@@ -101,6 +108,7 @@ tasks.register("publishWasmtimeLinuxArm64ToMavenRepository") {
     description = "Publish Linux ARM64 and its JVM Linux ARM64 runtime classifier."
     dependsOn(
         ":lib:publishLinuxArm64PublicationToWasmtimeRepository",
+        ":lib:worker:publishLinuxArm64PublicationToWasmtimeRepository",
         ":lib:copyJvmLinuxArm64ClassifierToWasmtimeRepository",
     )
 }
@@ -108,23 +116,35 @@ tasks.register("publishWasmtimeLinuxArm64ToMavenRepository") {
 tasks.register("publishWasmtimeWindowsX64ToMavenRepository") {
     group = "publishing"
     description = "Publish Windows x64 on a native Windows runner."
-    dependsOn(":lib:publishMingwX64PublicationToWasmtimeRepository")
+    dependsOn(
+        ":lib:publishMingwX64PublicationToWasmtimeRepository",
+        ":lib:worker:publishMingwX64PublicationToWasmtimeRepository",
+    )
 }
 
 tasks.register("publishWasmtimeMacosArm64ToMavenRepository") {
     group = "publishing"
     description = "Publish macOS ARM64 on an Apple Silicon runner."
-    dependsOn(":lib:publishMacosArm64PublicationToWasmtimeRepository")
+    dependsOn(
+        ":lib:publishMacosArm64PublicationToWasmtimeRepository",
+        ":lib:worker:publishMacosArm64PublicationToWasmtimeRepository",
+    )
 }
 
 tasks.register("publishWasmtimeIosArm64ToMavenRepository") {
     group = "publishing"
     description = "Publish iOS ARM64 on an Apple Silicon macOS runner."
-    dependsOn(":lib:publishIosArm64PublicationToWasmtimeRepository")
+    dependsOn(
+        ":lib:publishIosArm64PublicationToWasmtimeRepository",
+        ":lib:worker:publishIosArm64PublicationToWasmtimeRepository",
+    )
 }
 
 tasks.register("publishWasmtimeIosSimulatorArm64ToMavenRepository") {
     group = "publishing"
     description = "Publish iOS Simulator ARM64 on an Apple Silicon macOS runner."
-    dependsOn(":lib:publishIosSimulatorArm64PublicationToWasmtimeRepository")
+    dependsOn(
+        ":lib:publishIosSimulatorArm64PublicationToWasmtimeRepository",
+        ":lib:worker:publishIosSimulatorArm64PublicationToWasmtimeRepository",
+    )
 }
